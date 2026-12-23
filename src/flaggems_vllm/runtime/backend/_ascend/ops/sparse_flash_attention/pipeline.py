@@ -15,9 +15,7 @@
 """Unified Ascend TLE Cube/Vector 3-stage pipeline and physical-row preparer."""
 
 import triton
-import triton.experimental.tle as tle
 import triton.language as tl
-from triton.language.extra.cann.extension import sort as ascend_sort
 
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.common import (
     TL_FINITE_MASK_MAX_BLOCK,
@@ -28,9 +26,21 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.common imp
     TL_SENTINEL,
     TL_SORT_MIN_SPAN,
     _sfa_query_meta,
+    _TLEUnavailable,
 )
 
-ASCEND_PIPE = tle.dsa.ascend.PIPE
+# Keep the optional-dependency boundary narrow. Errors in kernel definitions
+# below must propagate even when no implementation was explicitly requested.
+try:
+    import triton.experimental.tle as tle
+    from triton.language.extra.cann.extension import sort as ascend_sort
+
+    ASCEND_PIPE = tle.dsa.ascend.PIPE
+except (ImportError, AttributeError, OSError) as exc:
+    raise _TLEUnavailable(
+        "Sparse flash attention v1 requires FlagTree Ascend TLE PIPE and CANN sort"
+    ) from exc
+
 TL_NUM_SUBCORES = tl.constexpr(2)
 TL_OUTPUT_LAG = tl.constexpr(2)
 TL_STATE_ROWS = tl.constexpr(5)  # row 0: max, row 1: sum, rows 2..4: alpha per slot

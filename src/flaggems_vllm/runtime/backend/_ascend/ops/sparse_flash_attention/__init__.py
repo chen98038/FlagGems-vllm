@@ -20,12 +20,11 @@ Cube/Vector 3-stage pipeline with automatic fallback to ``v0`` when the
 environment variable is unset and TLE is unavailable), or ``v2`` (reserved).
 Dispatch uses three unified, shape-general paths:
 
-1. Fused TLE Pipeline (``v1``): contiguous (or row-remapped strided) KV of any
-   layout (PA_BSND/TND/BSND), any page_size, any sparse_block_size, any
-   H in [1, 128], and any sparse window up to 4096 rows (padded cleanly to a
-   64/128/256/512 tile with optional short-remainder tail merged inline, inline
-   prolog index prep for short windows <=512, and automatic int64 load fallback
-   for >2 GiB caches).
+1. Fused TLE pipeline: contiguous or compatible row-strided shared KV.
+   Query heads and sparse block sizes are powers of two in [1, 128]. Paged
+   caches use 16-aligned pages up to 1024 rows, divisible by the block size.
+   The main window holds at most 4096 expanded rows. Up to four additional
+   rows can be combined separately when the FP32 workspace budget permits.
 2. Tiled Gather + Attention: low-occupancy / strided KV / ``v0`` shapes whose
    gather scratch fits in 64 MiB.
 3. Direct General Attention: oversized scratch (>64 MiB) or tiny unpaged fallback.
@@ -34,6 +33,7 @@ Dispatch uses three unified, shape-general paths:
 import math
 import os
 from dataclasses import dataclass, replace
+from typing import Optional
 
 import torch
 import triton
@@ -57,14 +57,14 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.common imp
 
 @dataclass(frozen=True)
 class _SFAContext:
-    query: object
-    key: object
-    query_rope: object
-    key_rope: object
-    sparse_indices: object
-    block_table: object
-    actual_seq_lengths_query: object
-    actual_seq_lengths_kv: object
+    query: torch.Tensor
+    key: torch.Tensor
+    query_rope: torch.Tensor
+    key_rope: torch.Tensor
+    sparse_indices: torch.Tensor
+    block_table: Optional[torch.Tensor]
+    actual_seq_lengths_query: Optional[torch.Tensor]
+    actual_seq_lengths_kv: Optional[torch.Tensor]
     scale_value: float
     layout_query: str
     layout_kv: str
@@ -147,8 +147,8 @@ def _validate_inputs(
         raise NotImplementedError("sparse_block_size must be a power of two in [1,128]")
     if not isinstance(return_softmax_lse, bool):
         raise TypeError("return_softmax_lse must be a bool")
-    if query_rope is None or key_rope is None:
-        raise NotImplementedError("this MLA interface requires separate query/key RoPE")
+    if (query_rope is None) != (key_rope is None):
+        raise ValueError("query_rope and key_rope must both be present or both be None")
     optional = (
         block_table,
         actual_seq_lengths_query,
@@ -170,7 +170,8 @@ def _validate_inputs(
     if query.dtype not in (torch.float16, torch.bfloat16):
         raise NotImplementedError("floating inputs must be FP16 or BF16")
     if any(
-        tensor.dtype != query.dtype for tensor in (key, value, query_rope, key_rope)
+        tensor is not None and tensor.dtype != query.dtype
+        for tensor in (key, value, query_rope, key_rope)
     ):
         raise ValueError("all floating inputs must have the same dtype")
     if any(
@@ -197,7 +198,7 @@ def _validate_inputs(
     num_query_heads = query.shape[-2]
     if num_query_heads not in cfg.SUPPORTED_QUERY_HEADS:
         raise NotImplementedError("query heads must be 1,2,4,8,16,32,64 or 128")
-    if query_rope.shape != (*query.shape[:-1], cfg.ROPE_DIM):
+    if query_rope is not None and query_rope.shape != (*query.shape[:-1], cfg.ROPE_DIM):
         raise ValueError("query_rope must match query with dimension 64")
     if key.ndim != (3 if layout_kv == "TND" else 4) or key.shape[-2:] != (
         1,
@@ -206,7 +207,7 @@ def _validate_inputs(
         raise ValueError(
             "cache rank must match its layout, with one KV head and dimension 512"
         )
-    if key_rope.shape != (*key.shape[:-1], cfg.ROPE_DIM):
+    if key_rope is not None and key_rope.shape != (*key.shape[:-1], cfg.ROPE_DIM):
         raise ValueError("key_rope must match key with dimension 64")
     if layout_query == "TND":
         if actual_seq_lengths_query is None or actual_seq_lengths_query.ndim != 1:
@@ -260,6 +261,8 @@ def _validate_inputs(
             if key.shape[0] != num_requests:
                 raise ValueError("query and cache batch sizes must match")
             kv_seq_capacity = key.shape[1]
+        else:
+            kv_seq_capacity = key.shape[0]
     if layout_kv in ("TND", "PA_BSND") and actual_seq_lengths_kv is None:
         raise ValueError("TND/paged KV requires actual_seq_lengths_kv")
     if not isinstance(scale_value, (int, float)) or not math.isfinite(scale_value):
@@ -269,6 +272,15 @@ def _validate_inputs(
         if (page_size > 0 and (page_size & (page_size - 1)) == 0)
         else -1
     )
+    if query_rope is None:
+        # NoPE uses the strided Triton path. Broadcast one zero over the
+        # cache instead of allocating or copying a RoPE cache per KV row.
+        query_rope = torch.zeros(
+            (*query.shape[:-1], cfg.ROPE_DIM), dtype=query.dtype, device=query.device
+        )
+        key_rope = torch.zeros((), dtype=key.dtype, device=key.device).expand(
+            *key.shape[:-1], cfg.ROPE_DIM
+        )
     return _SFAContext(
         query=query,
         key=key,
@@ -374,12 +386,17 @@ def _allocate_bank_spaced_buffers(ctx, specs):
     )
     arena = torch.empty((total_bytes,), dtype=torch.uint8, device=ctx.query.device)
     base_ptr = arena.data_ptr()
+    # A contiguous FP16/BF16 view can start two bytes into its storage.
+    # Align the bank reference, not the input. The period and step preserve
+    # this alignment for every typed view, including the int64 length buffer.
+    alignment = max(elem_bytes_map.get(dtype, 2) for _, dtype in specs)
+    reference = ctx.key.data_ptr() // alignment * alignment
     cursor = 0
     views = []
     for idx, (shape, dtype) in enumerate(specs):
         elem_bytes = elem_bytes_map.get(dtype, 2)
         rel_offset = (idx + 1) * step
-        delta = (ctx.key.data_ptr() + rel_offset - (base_ptr + cursor)) % period
+        delta = (reference + rel_offset - (base_ptr + cursor)) % period
         start = cursor + delta
         num_bytes = math.prod(shape) * elem_bytes
         views.append(arena[start : start + num_bytes].view(dtype).view(shape))
@@ -413,12 +430,8 @@ def _allocate_pipeline_workspaces(
 
 
 def _load_tle_kernels():
-    try:
-        from .pipeline import _sfa_pipeline, _sfa_prepare_indices
-    except (ImportError, AttributeError) as exc:
-        raise RuntimeError(
-            "Sparse flash attention v1 requires FlagTree Ascend TLE and CANN sort"
-        ) from exc
+    from .pipeline import _sfa_pipeline, _sfa_prepare_indices
+
     return _sfa_pipeline, _sfa_prepare_indices
 
 
@@ -992,7 +1005,15 @@ def sparse_flash_attention(
     attention_mode=cfg.MLA_ABSORB_ATTENTION_MODE,
     return_softmax_lse=False,
 ):
-    """vLLM-Ascend SFA interface for shared-KV MLA inference on Ascend 910B."""
+    """Forward-only Ascend shared-KV MLA, one 512-wide KV head and optional 64-wide RoPE.
+
+    Omit both RoPE tensors for NoPE. This uses the strided Triton path.
+    In causal mode (3), align queries to the right of the KV sequence. First
+    limit the number of sparse entries to ceil(visible_rows / block_size),
+    then reject out-of-range rows. Holes consume positions. Duplicate entries
+    retain their multiplicity. Without causal masking (0) the same entry
+    limit uses the entire declared KV length.
+    """
     raw_version = os.environ.get("GET_FLAGGEMS_VERSION")
     version = "v1" if raw_version is None else raw_version
     if version == "v0":
@@ -1000,7 +1021,7 @@ def sparse_flash_attention(
     elif version == "v1":
         try:
             tle_kernels = _load_tle_kernels()
-        except RuntimeError:
+        except cfg._TLEUnavailable:
             if raw_version is not None:
                 raise
             tle_kernels = None

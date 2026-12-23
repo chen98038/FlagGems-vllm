@@ -19,6 +19,7 @@ import math
 import os
 import subprocess
 import sys
+import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -276,8 +277,7 @@ def test_sparse_flash_attention_switches_version_and_v0_isolation(monkeypatch):
     monkeypatch.setattr(sfa, "_load_tle_kernels", load)
     inputs = make_inputs(CASES[1], "random", flaggems_vllm.device)
     inputs["sparse_block_size"] = 1
-    expected_output = load_vllm_sfa()(**inputs)[0]
-    _, expected_max, expected_sum = contract_cpu_reference(inputs)
+    expected_output, expected_max, expected_sum = contract_cpu_reference(inputs)
     inputs["return_softmax_lse"] = True
     # Default (None) -> v1 (+1 load), explicit v1 (+1 load), explicit v0 (+0 loads).
     for version, expected_load_count in ((None, 1), ("v1", 2), ("v0", 2)):
@@ -288,7 +288,9 @@ def test_sparse_flash_attention_switches_version_and_v0_isolation(monkeypatch):
         output, softmax_max, softmax_sum = flaggems_vllm.sparse_flash_attention(
             **inputs
         )
-        torch.testing.assert_close(output, expected_output, atol=0.01, rtol=0.01)
+        torch.testing.assert_close(
+            output.float().cpu(), expected_output, atol=0.01, rtol=0.01
+        )
         torch.testing.assert_close(
             (softmax_max.cpu(), softmax_sum.cpu()),
             (expected_max, expected_sum),
@@ -297,19 +299,61 @@ def test_sparse_flash_attention_switches_version_and_v0_isolation(monkeypatch):
         )
         assert load_count == expected_load_count
 
-    # Fresh subprocess check: v0 must never import the TLE pipeline module.
-    env = dict(os.environ, GET_FLAGGEMS_VERSION="v0")
-    code = (
-        "import sys, torch, flaggems_vllm; "
-        "from tests.sparse_flash_attention_utils import CASES, make_inputs; "
-        "inp = make_inputs(CASES[1], 'random', flaggems_vllm.device); "
-        "flaggems_vllm.sparse_flash_attention(**inp); torch.npu.synchronize(); "
-        "assert 'flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.pipeline' not in sys.modules"
+
+def test_sparse_flash_attention_missing_pipeline_dependencies():
+    # Remove PIPE before package registration. A v0 call must not import the
+    # pipeline, and an implicit v1 must fall back even on the first import.
+    code = textwrap.dedent(
+        """
+        import os
+        import sys
+        import torch
+        import triton.experimental.tle as tle
+        import triton.language.extra.cann.extension as cann
+
+        pipe = tle.dsa.ascend.PIPE
+        del tle.dsa.ascend.PIPE
+        import flaggems_vllm as gm
+        from tests.sparse_flash_attention_utils import make_contract_inputs
+
+        inputs = make_contract_inputs(gm.device, heads=2, qlens=(1,), klens=(128,))
+        with torch.inference_mode():
+            expected = gm.sparse_flash_attention(**inputs)
+            assert not any(name.endswith(".sparse_flash_attention.pipeline") for name in sys.modules)
+            for missing in ("PIPE", "sort"):
+                if missing == "sort":
+                    tle.dsa.ascend.PIPE = pipe
+                    del cann.sort
+                os.environ.pop("GET_FLAGGEMS_VERSION", None)
+                actual = gm.sparse_flash_attention(**inputs)
+                torch.testing.assert_close(actual, expected)
+                os.environ["GET_FLAGGEMS_VERSION"] = "v1"
+                try:
+                    gm.sparse_flash_attention(**inputs)
+                except RuntimeError as exc:
+                    assert missing in str(exc) and exc.__cause__ is not None
+                else:
+                    raise AssertionError(f"v1 must report missing {missing}")
+    """
     )
-    res = subprocess.run(
-        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=dict(os.environ, GET_FLAGGEMS_VERSION="v0"),
+        capture_output=True,
+        text=True,
+        timeout=180,
     )
-    assert res.returncode == 0, res.stderr + res.stdout
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_sparse_flash_attention_does_not_hide_kernel_errors(monkeypatch):
+    def broken():
+        raise RuntimeError("unexpected initialization error")
+
+    monkeypatch.delenv("GET_FLAGGEMS_VERSION", raising=False)
+    monkeypatch.setattr(_ascend_module(), "_load_tle_kernels", broken)
+    with pytest.raises(RuntimeError, match="unexpected initialization error"):
+        flaggems_vllm.sparse_flash_attention(None, None, None, None, 1.0)
 
 
 CONTRACT_CASES = (
@@ -808,3 +852,124 @@ def test_sparse_flash_attention_single_block_entry_gather(
     )
     inputs["scale_value"] = 1.0 / math.sqrt(576)
     _assert_sfa_contract(inputs)
+
+
+@pytest.mark.parametrize("version", ["v0", "v1"])
+@pytest.mark.parametrize("tokens", [15, 16, 17])
+@torch.inference_mode()
+def test_sparse_flash_attention_workspace_alignment(monkeypatch, version, tokens):
+    """Contiguous KV slices need not be aligned like FP32 or int64 scratch."""
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    inputs = make_contract_inputs(
+        flaggems_vllm.device,
+        dtype=torch.bfloat16,
+        heads=2,
+        qlens=(tokens,),
+        klens=(256,),
+        num_sparse_blocks=128,
+        mode=0,
+        return_softmax_stats=True,
+    )
+    inputs["scale_value"] = 1.0 / 24
+    key = inputs["key"]
+    ref = contract_cpu_reference(inputs)
+    storage = torch.empty(key.numel() + 4, dtype=key.dtype, device=key.device)
+    for offset in (0, 1, 2, 4):
+        view = storage[offset : offset + key.numel()].view_as(key)
+        view.copy_(key)
+        assert view.is_contiguous() and view.storage_offset() == offset
+        actual = flaggems_vllm.sparse_flash_attention(
+            **dict(inputs, key=view, value=view)
+        )
+        for got, expected in zip(actual, ref):
+            torch.testing.assert_close(
+                got.float().cpu(), expected, atol=0.01, rtol=0.01
+            )
+
+
+@pytest.mark.parametrize("layout", ["BSND", "TND"])
+@torch.inference_mode()
+def test_sparse_flash_attention_bounds_nonpaged_lengths(layout):
+    inputs = make_contract_inputs(
+        flaggems_vllm.device,
+        heads=2,
+        qlens=(8, 8, 8),
+        klens=(128, 128, 128),
+        query_layout=layout,
+        kv_layout=layout,
+        num_sparse_blocks=128,
+        mode=0,
+    )
+    key = inputs["key"].view(3, 128, 512)
+    for index in range(3):
+        key[index].fill_(index + 1)
+    indices = inputs["sparse_indices"].view(3, 8, -1)
+    indices.fill_(-1)
+    indices[:, :, 0] = 0
+    if layout == "BSND":
+        indices[0, :, 0] = 128
+        lengths, expected = [129, -1, 128], [0, 0, 3]
+    else:
+        # A backwards end empties request 1. Request 2 starts at the
+        # previous high-water mark, and its end is bounded by storage.
+        indices[2, 1:, 0] = 256
+        lengths, expected = [128, 64, 385], [1, 0, 2]
+    inputs["actual_seq_lengths_kv"].copy_(torch.tensor(lengths, dtype=torch.int32))
+    output = flaggems_vllm.sparse_flash_attention(**inputs)[0].view(3, 8, 2, 512).cpu()
+    assert output[:, 0, 0, 0].tolist() == expected
+    if layout == "TND":
+        assert torch.count_nonzero(output[2, 1:]) == 0
+
+
+@pytest.mark.parametrize(
+    "indices,expected", [([0, 1], 2), ([0, 2, 1], 1), ([0, -1, 1], 1), ([0, 0, 1], 1)]
+)
+@torch.inference_mode()
+def test_sparse_flash_attention_causal_prefix(indices, expected):
+    # Position one can see exactly two entries. Filtering first and then
+    # taking two valid entries would incorrectly include the third entry.
+    inputs = make_contract_inputs(
+        flaggems_vllm.device,
+        heads=2,
+        qlens=(128,),
+        klens=(128,),
+        num_sparse_blocks=128,
+        mode=3,
+    )
+    inputs["query"].zero_()
+    inputs["query_rope"].zero_()
+    inputs["key"].zero_()
+    inputs["key"][0, 0].fill_(1)
+    inputs["key"][0, 1].fill_(3)
+    row = inputs["sparse_indices"][1, 0]
+    row.fill_(-1)
+    row[: len(indices)].copy_(torch.tensor(indices, dtype=torch.int32))
+    output = flaggems_vllm.sparse_flash_attention(**inputs)[0]
+    assert (output[1].cpu() == expected).all()
+
+
+@torch.inference_mode()
+def test_sparse_flash_attention_nope():
+    inputs = make_contract_inputs(
+        flaggems_vllm.device,
+        dtype=torch.bfloat16,
+        heads=2,
+        qlens=(16,),
+        klens=(512,),
+        num_sparse_blocks=128,
+        mode=3,
+        return_softmax_stats=True,
+    )
+    inputs["scale_value"] = 1 / 24
+    inputs["query_rope"].zero_()
+    inputs["key_rope"].zero_()
+    expected = contract_cpu_reference(inputs)
+    inputs["query_rope"] = None
+    with pytest.raises(ValueError, match="both"):
+        flaggems_vllm.sparse_flash_attention(**inputs)
+    inputs["key_rope"] = None
+    actual = flaggems_vllm.sparse_flash_attention(**inputs)
+    native = load_vllm_sfa()(**dict(inputs, return_softmax_lse=False))[0]
+    torch.testing.assert_close(actual[0], native, atol=0.01, rtol=0.01)
+    for value, reference in zip(actual, expected):
+        torch.testing.assert_close(value.float().cpu(), reference, atol=0.01, rtol=0.01)

@@ -20,6 +20,11 @@ import triton.language as tl
 
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 
+
+class _TLEUnavailable(RuntimeError):
+    """Optional Ascend pipeline dependencies are missing."""
+
+
 INT32_MAX = 2**31 - 1
 INT64_MAX = 2**63 - 1
 KV_DIM = 512
@@ -156,12 +161,24 @@ def _sfa_query_meta(
     if HAS_KV_LENGTHS:
         kv_len = tl.load(kv_lengths_ptr + request_idx).to(tl.int64)
         if KV_IS_TND:
-            kv_start = tl.load(
-                kv_lengths_ptr + tl.maximum(request_idx - 1, 0),
-                request_idx > 0,
-                other=0,
-            ).to(tl.int64)
-            kv_len -= kv_start
+            # Use the high-water mark of previous ends. A decreasing or
+            # negative cumulative end must never expose earlier KV rows again.
+            if REQ_LANES > 1:
+                lanes = tl.arange(0, REQ_LANES)
+                prev = tl.load(kv_lengths_ptr + lanes, lanes < request_idx, other=0)
+                kv_start = tl.max(prev, 0).to(tl.int64)
+            elif REQ_LANES == 0:
+                for offset in range(0, request_idx, 128):
+                    lanes = offset + tl.arange(0, 128)
+                    prev = tl.load(kv_lengths_ptr + lanes, lanes < request_idx, other=0)
+                    kv_start = tl.maximum(kv_start, tl.max(prev, 0).to(tl.int64))
+            kv_start = tl.minimum(kv_start, kv_seq_capacity)
+            kv_len = tl.maximum(tl.minimum(kv_len, kv_seq_capacity) - kv_start, 0)
+        else:
+            # Paged caches have no dense per-request capacity (zero sentinel).
+            kv_len = tl.where(
+                kv_seq_capacity > 0, tl.minimum(kv_len, kv_seq_capacity), kv_len
+            )
     else:
         kv_len = tl.full((), 0, tl.int64) + kv_seq_capacity
     kv_end = (
@@ -268,6 +285,18 @@ def _sfa_load_cache(
         row_addr = row_indices.to(tl.int64) if USE_I64_CACHE else row_indices
         ptrs = cache_ptr + row_addr[:, None] * ROW_WIDTH + col_indices[None, :]
         return tl.load(ptrs) if mask is None else tl.load(ptrs, mask[:, None], other=0)
+    elif SPEC[1] == 0 and SPEC[2] == 0 and SPEC[3] == 0:
+        value = tl.load(cache_ptr)
+        values = tl.full(
+            (row_indices.shape[0], col_indices.shape[0]),
+            value,
+            cache_ptr.dtype.element_ty,
+        )
+        return (
+            values
+            if mask is None
+            else tl.where(mask[:, None], values, 0.0).to(cache_ptr.dtype.element_ty)
+        )
     else:
         rows_per_group: tl.constexpr = SPEC[0]
         group_stride: tl.constexpr = SPEC[1]
@@ -313,7 +342,19 @@ def _sfa_store_strided_rows(
     use_i64: tl.constexpr = SPEC[4]
     idx = row_indices.to(tl.int64 if use_i64 else tl.int32)
     bases = (idx // rows_per_group) * group_stride + (idx % rows_per_group) * row_stride
-    if col_stride == 0:
+    if group_stride == 0 and row_stride == 0 and col_stride == 0:
+        # A scalar broadcast (including NoPE) must stay a scalar load.
+        # Ascend cannot lower a vector of identical zero-stride pointers.
+        value = tl.load(cache_ptr)
+        dst_rows = dst_base + tl.arange(0, row_indices.shape[0])
+        values = tl.full(
+            (row_indices.shape[0], ROW_WIDTH), value, cache_ptr.dtype.element_ty
+        )
+        tl.store(
+            dst_tok_ptr + dst_rows[:, None] * ROW_WIDTH + col_indices[None, :],
+            values if ALL_VALID else tl.where(valid_mask[:, None], values, 0.0),
+        )
+    elif col_stride == 0:
         vals = (
             tl.load(cache_ptr + bases)
             if ALL_VALID

@@ -71,6 +71,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_weight_scale import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_inv_rope_int8_quant import (
     fused_inv_rope_int8_quant,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
 )
@@ -162,6 +163,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.kpool_state_compress import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.kv_rmsnorm_rope_cache import (
     kv_rmsnorm_rope_cache,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
     lightning_indexer,
@@ -311,6 +316,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
     w8a8_block_int8_matmul,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
+from flaggems_vllm.utils import triton_version_utils
 
 w8a8_block_matmul = w8a8_block_int8_matmul
 
@@ -346,6 +352,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
+    "fused_kda_gate",
     "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
@@ -387,6 +394,8 @@ __all__ = [
     "kda_recoverssm_verify",
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
+    "lightning_attention",
+    "lightning_attention_decode",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",
@@ -480,3 +489,15 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "moe_sum",
 ]
+
+# BSND FlashAttention binds the Ascend PIPE enum at import time.
+if triton_version_utils.has_triton_tle_attrs(("dsa.ascend.PIPE",)):
+    from flaggems_vllm.runtime.backend._ascend.ops.flash_attention_bsnd import (
+        flash_attention_bsnd,
+        flash_attention_forward,
+    )
+
+    __all__ += [
+        "flash_attention_bsnd",
+        "flash_attention_forward",
+    ]

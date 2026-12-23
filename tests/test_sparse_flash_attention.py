@@ -16,6 +16,9 @@
 
 import importlib
 import math
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -43,12 +46,13 @@ pytestmark = [
 ]
 
 
-def module():
+def _ascend_module():
     return importlib.import_module(
         "flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention"
     )
 
 
+@pytest.mark.op_timeout(5400)
 @pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("mode", MODES)
@@ -229,10 +233,10 @@ def test_sparse_flash_attention_core_query(monkeypatch, properties, expected):
 
     monkeypatch.setattr(torch.npu, "get_device_properties", device_properties)
     if isinstance(expected, tuple):
-        assert module()._get_core_num(device) == expected
+        assert _ascend_module()._get_core_num(device) == expected
     else:
         with pytest.raises(expected):
-            module()._get_core_num(device)
+            _ascend_module()._get_core_num(device)
 
 
 def test_sparse_flash_attention_core_query_failure(monkeypatch):
@@ -241,7 +245,71 @@ def test_sparse_flash_attention_core_query_failure(monkeypatch):
 
     monkeypatch.setattr(torch.npu, "get_device_properties", unavailable)
     with pytest.raises(RuntimeError, match="Cannot query physical NPU core counts"):
-        module()._get_core_num(torch.device("npu:0"))
+        _ascend_module()._get_core_num(torch.device("npu:0"))
+
+
+@pytest.mark.parametrize(
+    "version,error,pattern",
+    [
+        ("v2", NotImplementedError, "v2 is reserved"),
+        ("V1", ValueError, "GET_FLAGGEMS_VERSION"),
+        ("", ValueError, "GET_FLAGGEMS_VERSION"),
+    ],
+)
+def test_sparse_flash_attention_rejects_version(monkeypatch, version, error, pattern):
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    with pytest.raises(error, match=pattern):
+        flaggems_vllm.sparse_flash_attention(None, None, None, None, 1.0)
+
+
+@torch.inference_mode()
+def test_sparse_flash_attention_switches_version_and_v0_isolation(monkeypatch):
+    sfa = _ascend_module()
+    load_tle_kernels = sfa._load_tle_kernels
+    load_count = 0
+
+    def load():
+        nonlocal load_count
+        load_count += 1
+        return load_tle_kernels()
+
+    monkeypatch.setattr(sfa, "_load_tle_kernels", load)
+    inputs = make_inputs(CASES[1], "random", flaggems_vllm.device)
+    inputs["sparse_block_size"] = 1
+    expected_output = load_vllm_sfa()(**inputs)[0]
+    _, expected_max, expected_sum = contract_cpu_reference(inputs)
+    inputs["return_softmax_lse"] = True
+    # Default (None) -> v1 (+1 load), explicit v1 (+1 load), explicit v0 (+0 loads).
+    for version, expected_load_count in ((None, 1), ("v1", 2), ("v0", 2)):
+        if version is None:
+            monkeypatch.delenv("GET_FLAGGEMS_VERSION", raising=False)
+        else:
+            monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+        output, softmax_max, softmax_sum = flaggems_vllm.sparse_flash_attention(
+            **inputs
+        )
+        torch.testing.assert_close(output, expected_output, atol=0.01, rtol=0.01)
+        torch.testing.assert_close(
+            (softmax_max.cpu(), softmax_sum.cpu()),
+            (expected_max, expected_sum),
+            atol=0.01,
+            rtol=0.01,
+        )
+        assert load_count == expected_load_count
+
+    # Fresh subprocess check: v0 must never import the TLE pipeline module.
+    env = dict(os.environ, GET_FLAGGEMS_VERSION="v0")
+    code = (
+        "import sys, torch, flaggems_vllm; "
+        "from tests.sparse_flash_attention_utils import CASES, make_inputs; "
+        "inp = make_inputs(CASES[1], 'random', flaggems_vllm.device); "
+        "flaggems_vllm.sparse_flash_attention(**inp); torch.npu.synchronize(); "
+        "assert 'flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention.pipeline' not in sys.modules"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
 
 
 CONTRACT_CASES = (
@@ -455,7 +523,7 @@ def test_sparse_flash_attention_large_strided_copy():
         (65536, 2048), dtype=torch.float16, device=flaggems_vllm.device
     ).uniform_(-1, 1)
     view = storage[:, ::2]
-    actual = module()._sfa_make_contiguous(view)
+    actual = _ascend_module()._sfa_make_contiguous(view)
     torch.testing.assert_close(actual, view.contiguous(), atol=0, rtol=0)
 
 
@@ -711,5 +779,32 @@ def test_sparse_flash_attention_glm_selection_tail(dtype):
     inputs["key_rope"].zero_()
     physical = inputs["block_table"][0, tail // 64].long() * 64 + tail % 64
     inputs["key"].view(-1, 512)[physical] = 0.5
+    inputs["scale_value"] = 1.0 / math.sqrt(576)
+    _assert_sfa_contract(inputs)
+
+
+@pytest.mark.parametrize("version", ["v0", "v1"])
+@pytest.mark.parametrize(
+    "sparse_block_size,num_sparse_blocks,page_size",
+    [(64, 1, 64), (64, 3, 64), (128, 1, 128), (128, 3, 128)],
+)
+@torch.inference_mode()
+def test_sparse_flash_attention_single_block_entry_gather(
+    monkeypatch, version, sparse_block_size, num_sparse_blocks, page_size
+):
+    """Cover CHUNK == SPARSE_BLOCK_SIZE (BLOCK_ENTRIES == 1) in pipeline prep."""
+    monkeypatch.setenv("GET_FLAGGEMS_VERSION", version)
+    inputs = make_contract_inputs(
+        flaggems_vllm.device,
+        dtype=torch.bfloat16,
+        heads=16,
+        page_size=page_size,
+        num_sparse_blocks=num_sparse_blocks,
+        sparse_block=sparse_block_size,
+        qlens=(8, 8),
+        klens=(1024, 1024),
+        mode=3,
+        return_softmax_stats=True,
+    )
     inputs["scale_value"] = 1.0 / math.sqrt(576)
     _assert_sfa_contract(inputs)

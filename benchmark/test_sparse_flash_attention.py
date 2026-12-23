@@ -41,14 +41,43 @@ from tests.sparse_flash_attention_utils import (
 from .conftest import TEST_RESULTS, Config, emit_record_logger, update_result
 from .consts import BenchmarkMetrics, BenchmarkResult
 
+_IS_ASCEND = (
+    flaggems_vllm.vendor_name == "ascend"
+    and hasattr(torch, "npu")
+    and torch.npu.is_available()
+)
 pytestmark = [
     pytest.mark.sparse_flash_attention,
-    pytest.mark.skipif(
-        flaggems_vllm.vendor_name != "ascend", reason="requires an Ascend NPU"
-    ),
+    pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU"),
 ]
 
 
+def _record_metrics(dtype_str: str, metrics: BenchmarkMetrics) -> None:
+    result = BenchmarkResult(
+        op_name="sparse_flash_attention",
+        dtype=dtype_str,
+        mode=Config.mode.value,
+        level=Config.bench_level.value,
+        result=[metrics],
+    )
+    records = TEST_RESULTS.get(result.op_name, {}).get("details", [])
+    existing = next(
+        (
+            record
+            for record in records
+            if (record["dtype"], record["mode"], record["level"])
+            == (result.dtype, result.mode, result.level)
+        ),
+        None,
+    )
+    if existing is None:
+        update_result(result.op_name, asdict(result))
+    else:
+        existing["result"].append(asdict(metrics))
+    emit_record_logger(result.to_json())
+
+
+@pytest.mark.op_timeout(5400)
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("mode", MODES)
 @torch.inference_mode()
@@ -68,7 +97,6 @@ def test_sparse_flash_attention_perf(case, mode):
     torch.testing.assert_close(
         candidate(), reference(), atol=0.01, rtol=0.01, equal_nan=False
     )
-    # Initialize both runtime paths before the profiler counts kernel rows.
     for _ in range(5):
         candidate()
         reference()
@@ -97,7 +125,6 @@ def test_sparse_flash_attention_perf(case, mode):
         f"kv=shared candidate_us={ours:.4f} baseline_us={ref:.4f} "
         f"speedup={ref / ours:.4f}"
     )
-    # The repository report uses milliseconds; samples above are microseconds.
     metrics = BenchmarkMetrics(
         shape_detail={
             "query": tuple(inputs["query"].shape),
@@ -110,32 +137,10 @@ def test_sparse_flash_attention_perf(case, mode):
         latency=ours / 1000,
         speedup=ref / ours,
     )
-    result = BenchmarkResult(
-        op_name="sparse_flash_attention",
-        dtype=str(inputs["query"].dtype),
-        mode=Config.mode.value,
-        level=Config.bench_level.value,
-        result=[metrics],
-    )
-    # parse_perf_data consumes one record per dtype. Aggregate parametrized
-    # cases so later cases do not replace earlier shapes in the CI summary.
-    records = TEST_RESULTS.get(result.op_name, {}).get("details", [])
-    existing = next(
-        (
-            record
-            for record in records
-            if (record["dtype"], record["mode"], record["level"])
-            == (result.dtype, result.mode, result.level)
-        ),
-        None,
-    )
-    if existing is None:
-        update_result(result.op_name, asdict(result))
-    else:
-        existing["result"].append(asdict(metrics))
-    emit_record_logger(result.to_json())
+    _record_metrics(str(inputs["query"].dtype), metrics)
 
 
+@pytest.mark.op_timeout(5400)
 @pytest.mark.glm
 @pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
@@ -207,25 +212,4 @@ def test_sparse_flash_attention_glm_perf(case, phase, dtype):
         latency=ours / 1000,
         speedup=ref / ours,
     )
-    result = BenchmarkResult(
-        op_name="sparse_flash_attention",
-        dtype=str(dtype),
-        mode=Config.mode.value,
-        level=Config.bench_level.value,
-        result=[metrics],
-    )
-    records = TEST_RESULTS.get(result.op_name, {}).get("details", [])
-    existing = next(
-        (
-            record
-            for record in records
-            if (record["dtype"], record["mode"], record["level"])
-            == (result.dtype, result.mode, result.level)
-        ),
-        None,
-    )
-    if existing is None:
-        update_result(result.op_name, asdict(result))
-    else:
-        existing["result"].append(asdict(metrics))
-    emit_record_logger(result.to_json())
+    _record_metrics(str(dtype), metrics)

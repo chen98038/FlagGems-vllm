@@ -43,6 +43,9 @@ from tests.sparse_flash_attention_utils import (
 _IS_ASCEND = flaggems_vllm.vendor_name == "ascend" and hasattr(torch, "npu")
 pytestmark = [
     pytest.mark.sparse_flash_attention,
+    # optest budgets the whole operator process, including cold compilation
+    # of the layout, block size, dtype and split specializations below.
+    pytest.mark.op_timeout(5400),
     pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU"),
 ]
 
@@ -53,7 +56,7 @@ def _ascend_module():
     )
 
 
-@pytest.mark.op_timeout(5400)
+# check_operator_markers.py also requires an explicit function decorator.
 @pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("mode", MODES)
@@ -620,7 +623,6 @@ def test_sparse_flash_attention_long_selection_updates(dtype):
 
 
 @pytest.mark.glm
-@pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("phase", GLM_PHASES)
 @pytest.mark.parametrize("case", GLM_CASES, ids=lambda case: case.name)
@@ -710,7 +712,6 @@ GLM_CONTRACT_CASES = [
 
 
 @pytest.mark.glm
-@pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize(
     "config",
@@ -733,7 +734,6 @@ def test_sparse_flash_attention_glm_causal_padding_and_stats(config, dtype):
 
 
 @pytest.mark.glm
-@pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("qlens", [(8, 9), (22, 23)], ids=["t17", "t45"])
 @torch.inference_mode()
@@ -793,7 +793,6 @@ def test_sparse_flash_attention_glm_large_query_updates(dtype, qlens):
 
 
 @pytest.mark.glm
-@pytest.mark.sparse_flash_attention
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("tokens", [1, 4])
 @torch.inference_mode()

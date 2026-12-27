@@ -1,6 +1,6 @@
 # MLU eager bindings
 
-The MLU wheel extends the existing opt-in dispatch with 39 public operators.
+The MLU wheel provides 39 public operators in addition to `cast_sigmoid`.
 The top-level API and matching package re-exports share a signature-preserving
 adapter. Direct leaf-module imports and the adapter's `__wrapped__` attribute
 provide the original Python launcher. Unsupported signatures follow the original
@@ -113,13 +113,13 @@ back to the host.
 | mhc_pre, mhc_pre_broadcast | BF16, four streams, 1 to 512 tokens and widths divisible by 128 |
 
 The extension uses FlagGems device guards, current streams, and its installed
-libtriton_jit. Launch geometry is static or derived from shapes. Existing
-NVIDIA tuning and vendor dispatch stay unchanged. Cold specializations still
-compile. Three FP8 paths store the E4M3FN encoding via byte views and reuse
+libtriton_jit. Launch geometry is static or derived from shapes. Cold
+specializations still compile. Three FP8 paths store the E4M3FN encoding via byte views and reuse
 the repository's software encoder. The MLU routing path avoids packed INT64
 ranking. The sampler uses explicit 32-bit halves of the generator state. A singleton
 seed or position with non-unit stride uses the original implementation.
-Native per-token quantization iterates over groups with a bounded launch grid. The default FP32 path normalizes with the rounded stored scale.
+Native per-token quantization iterates over groups with a bounded launch grid.
+The default FP32 path normalizes with the rounded stored scale.
 If that scale underflows to zero, nonzero values saturate and zeros stay
 zero. The original magnitudes cannot be recovered from a zero scale.
 UE8M0 uses a positive scale floor.

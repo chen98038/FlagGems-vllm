@@ -24,14 +24,6 @@ import tempfile
 from importlib.metadata import distribution, version
 from pathlib import Path
 
-_DEVICES = {
-    "CUDA": ("cuda", "nvidia"),
-    "IX": ("cuda", "iluvatar"),
-    "MLU": ("mlu", "cambricon"),
-    "MUSA": ("musa", "mthreads"),
-    "NPU": ("npu", "ascend"),
-}
-
 _SMOKE_KERNEL_SRC = """import triton
 import triton.language as tl
 
@@ -45,10 +37,10 @@ def _smoke_copy_kernel(src_ptr, dst_ptr, n, BLOCK_SIZE: tl.constexpr):
 """
 
 
-def check_build(info, backend, native, abi):
+def check_build(info, native, abi):
     expected = {
-        "backend": backend,
-        "native": f"flag-gems-cpp-{backend.lower()}=={native.version}",
+        "backend": "MLU",
+        "native": f"flag-gems-cpp-mlu=={native.version}",
         "flaggems_vllm": version("flaggems-vllm"),
         "torch": version("torch"),
         "cxx11_abi": abi,
@@ -77,16 +69,14 @@ def check_jit(root):
     print("JIT", expected, flush=True)
 
 
-def check(backend, first):
+def check(first):
     import torch
+    import torch_mlu  # noqa: F401
 
-    device, vendor = _DEVICES[backend]
-    if device != "cuda":
-        importlib.import_module(f"torch_{device}")
-    api = getattr(torch, device)
-    native = distribution(f"flag-gems-cpp-{backend.lower()}")
+    api = torch.mlu
+    native = distribution("flag-gems-cpp-mlu")
     root = Path(native.locate_file("flag_gems")).resolve()
-    wheel = distribution(f"flaggems-vllm-cpp-{backend.lower()}")
+    wheel = distribution("flaggems-vllm-cpp-mlu")
     (library,) = [
         wheel.locate_file(file)
         for file in wheel.files
@@ -95,7 +85,7 @@ def check(backend, first):
     # Check the exact builds before either shared object is loaded.
     info = json.loads(library.with_name("_cpp_build.json").read_text(encoding="utf-8"))
     abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
-    check_build(info, backend, native, abi)
+    check_build(info, native, abi)
     print(first, info, library, flush=True)
     if first == "extension":
         # Importing the parent Python package can eagerly import FlagGems.
@@ -112,12 +102,12 @@ def check(backend, first):
     main = importlib.import_module("flag_gems.c_operators")
     assert Path(main.__file__).parent.samefile(root)
     assert library.samefile(ext.__file__)
-    assert ext.backend == backend and flaggems_vllm.vendor_name == vendor
+    assert ext.backend == "MLU" and flaggems_vllm.vendor_name == "cambricon"
     assert ext.cxx11_abi == abi
     assert Path(ext._jit_script_dir()).samefile(root / "share/triton_jit/scripts")
     check_jit(root)
 
-    x = torch.arange(1, 17, dtype=torch.float32, device=device)
+    x = torch.arange(1, 17, dtype=torch.float32, device="mlu")
     y = torch.zeros_like(x)
     before = ext._current_stream(x)
     producer = api.current_stream()
@@ -141,7 +131,7 @@ def check(backend, first):
         raise RuntimeError("Triton copy returned incorrect data")
     print(
         "PASS",
-        backend,
+        "MLU",
         first,
         "streams",
         before,
@@ -154,11 +144,11 @@ def check(backend, first):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=_DEVICES)
+    parser.add_argument("backend", choices=["MLU"])
     parser.add_argument("--first", choices=["extension", "main"])
     args = parser.parse_args()
     if args.first:
-        check(args.backend, args.first)
+        check(args.first)
     else:
         script = str(Path(__file__).resolve())
         for order in ("extension", "main"):

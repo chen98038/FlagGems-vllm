@@ -34,8 +34,19 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(setup_cpp.MLU_ABI, self.dispatch._MLU_ABI)
         self.assertEqual(len(self.dispatch._MLU_OPS), 39)
         for base in ["0.3.0.dev1", "0.3.0+build"]:
-            self.assertNotEqual(setup_cpp.native_version(base, "MLU"), base)
-            self.assertEqual(setup_cpp.native_version(base, "CUDA"), base)
+            version = setup_cpp.native_version(base)
+            self.assertTrue(version.endswith(f"mluabi{setup_cpp.MLU_ABI}"))
+            self.assertEqual(version.count("+"), 1)
+
+    def test_other_vendors_leave_python_dispatch_untouched(self):
+        d = self.dispatch
+        original = object()
+        public = {"cast_sigmoid": original, "moe_sum": original}
+        with patch.object(d, "_load_extension") as load:
+            for vendor in ("another_vendor", None):
+                d.install_cpp_ops(public, vendor)
+            load.assert_not_called()
+        self.assertEqual(public, {"cast_sigmoid": original, "moe_sum": original})
 
     def test_adapter(self):
         def public(x, /, n=2, *, alpha=1):
@@ -108,19 +119,22 @@ class BindingTests(unittest.TestCase):
                     with self.assertRaisesRegex(
                         ImportError, "incompatible native build"
                     ):
-                        d._load_extension("MLU")
+                        d._load_extension()
                 loader.assert_not_called()
                 manifest.write_text(json.dumps(dict(info, mlu_abi=d._MLU_ABI)))
                 ext = SimpleNamespace(backend="MLU", cxx11_abi=1, _mlu_abi=d._MLU_ABI)
                 loader.return_value = ext
                 with self.assertRaisesRegex(ImportError, "operator bindings"):
-                    d._load_extension("MLU")
+                    d._load_extension()
                 ext._mlu_modules = {k: k for k in d._MLU_OPS}
                 with self.assertRaisesRegex(ImportError, "operator bindings"):
-                    d._load_extension("MLU")
+                    d._load_extension()
                 for name in d._MLU_OPS:
                     setattr(ext, name, Mock())
-                self.assertIs(ext, d._load_extension("MLU"))
+                with self.assertRaisesRegex(ImportError, "operator bindings"):
+                    d._load_extension()
+                ext.cast_sigmoid = Mock()
+                self.assertIs(ext, d._load_extension())
                 ext._mlu_abi -= 1
                 with self.assertRaisesRegex(ImportError, "operator bindings"):
-                    d._load_extension("MLU")
+                    d._load_extension()

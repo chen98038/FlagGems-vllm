@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Opt-in native bindings installed once after vendor dispatch."""
+"""Opt-in MLU bindings installed once after Cambricon vendor dispatch."""
 
 import json
 import warnings
@@ -72,45 +72,36 @@ _MLU_OPS = frozenset(
     }
 )
 
-_BACKENDS = {
-    "nvidia": "CUDA",
-    "iluvatar": "IX",
-    "mthreads": "MUSA",
-    "cambricon": "MLU",
-    "ascend": "NPU",
-}
 
-
-def _load_extension(backend):
+def _load_extension():
     spec = find_spec("flaggems_vllm._cpp_ops")
     if not spec or not spec.origin:
         raise ImportError("flaggems_vllm._cpp_ops is not installed")
     manifest = Path(spec.origin).with_name("_cpp_build.json")
     info = json.loads(manifest.read_text(encoding="utf-8"))
-    native = f"flag-gems-cpp-{backend.lower()}"
+    native = "flag-gems-cpp-mlu"
     expected = {
-        "backend": backend,
+        "backend": "MLU",
+        "mlu_abi": _MLU_ABI,
         "torch": version("torch"),
         "native": f"{native}=={version(native)}",
         "flaggems_vllm": version("flaggems-vllm"),
         "cxx11_abi": int(torch._C._GLIBCXX_USE_CXX11_ABI),
     }
-    if backend == "MLU":
-        expected["mlu_abi"] = _MLU_ABI
     if not isinstance(info, dict) or any(info.get(k) != v for k, v in expected.items()):
         raise ImportError(f"incompatible native build: {info!r}, expected {expected!r}")
     ext = import_module("flaggems_vllm._cpp_ops")
-    if ext.backend != backend or ext.cxx11_abi != expected["cxx11_abi"]:
+    if ext.backend != "MLU" or ext.cxx11_abi != expected["cxx11_abi"]:
         raise ImportError("native backend or Torch ABI mismatch")
-    if backend == "MLU":
-        modules = getattr(ext, "_mlu_modules", None)
-        if (
-            getattr(ext, "_mlu_abi", None) != _MLU_ABI
-            or not isinstance(modules, dict)
-            or modules.keys() != _MLU_OPS
-            or not all(callable(getattr(ext, name, None)) for name in _MLU_OPS)
-        ):
-            raise ImportError("incompatible MLU operator bindings")
+    modules = getattr(ext, "_mlu_modules", None)
+    if (
+        getattr(ext, "_mlu_abi", None) != _MLU_ABI
+        or not isinstance(modules, dict)
+        or modules.keys() != _MLU_OPS
+        or not callable(getattr(ext, "cast_sigmoid", None))
+        or not all(callable(getattr(ext, name, None)) for name in _MLU_OPS)
+    ):
+        raise ImportError("incompatible MLU operator bindings")
     return ext
 
 
@@ -132,15 +123,12 @@ def _public_entry(original, native):
 
 
 def install_cpp_ops(namespace, vendor):
-    backend = _BACKENDS.get(vendor)
-    if not backend:
+    if vendor != "cambricon":
         return
     try:
-        ext = _load_extension(backend)
+        ext = _load_extension()
         # Only replace the original public entry, never a vendor override.
-        bindings = {"cast_sigmoid": "cast_sigmoid"}
-        if backend == "MLU":
-            bindings.update(ext._mlu_modules)
+        bindings = {"cast_sigmoid": "cast_sigmoid", **ext._mlu_modules}
         updates = {}
         aliases = []
         for name, module in bindings.items():

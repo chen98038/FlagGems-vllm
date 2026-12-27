@@ -26,13 +26,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from setup_cpp import (  # noqa: E402
     MLU_ABI,
     build_extension,
+    check_mlu_backend,
     native_package,
     native_version,
-    selected_backend,
 )
 
-backend = selected_backend()
-root, native_requirement = native_package(backend)
+check_mlu_backend()
+root, native_requirement = native_package()
 python_version = version("flaggems-vllm")
 
 
@@ -41,14 +41,13 @@ class NativeBuild(BuildExtension):
         super().run()
         # Readable before dlopen, even if the installed Torch ABI has changed.
         info = {
-            "backend": backend,
+            "backend": "MLU",
+            "mlu_abi": MLU_ABI,
             "torch": version("torch"),
             "cxx11_abi": int(torch._C._GLIBCXX_USE_CXX11_ABI),
             "native": native_requirement,
             "flaggems_vllm": python_version,
         }
-        if backend == "MLU":
-            info["mlu_abi"] = MLU_ABI
         binary = Path(self.get_ext_fullpath("flaggems_vllm._cpp_ops"))
         binary.with_name("_cpp_build.json").write_text(
             json.dumps(info, sort_keys=True) + "\n", encoding="utf-8"
@@ -56,10 +55,10 @@ class NativeBuild(BuildExtension):
 
 
 setup(
-    name=f"flaggems-vllm-cpp-{backend.lower()}",
-    version=native_version(python_version, backend),
+    name="flaggems-vllm-cpp-mlu",
+    version=native_version(python_version),
     packages=[],
     install_requires=[f"flaggems-vllm=={python_version}", native_requirement],
-    ext_modules=[build_extension(backend, root)],
+    ext_modules=[build_extension(root)],
     cmdclass={"build_ext": NativeBuild},
 )

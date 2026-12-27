@@ -34,7 +34,7 @@ device = runtime.device.name
 vendor_name = runtime.device.vendor_name
 runtime.replace_customized_ops(globals())
 
-if _os.environ.get("FLAGGEMS_VLLM_USE_CPP") == "1":
+if vendor_name == "cambricon" and _os.environ.get("FLAGGEMS_VLLM_USE_CPP") == "1":
     from flaggems_vllm._cpp_dispatch import install_cpp_ops as _install_cpp_ops
 
     _install_cpp_ops(globals(), vendor_name)

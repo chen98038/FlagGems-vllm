@@ -15,7 +15,6 @@
 """Packaging checks that run without an accelerator or an installed Torch."""
 
 import os
-import platform
 import tempfile
 import types
 import unittest
@@ -27,10 +26,9 @@ import setup_cpp
 import smoke
 
 
-def _populate_jit_tree(prefix, backend, with_fmt=True):
+def _populate_jit_tree(prefix, with_fmt=True):
     items = [
         "include/triton_jit/triton_jit_function.h",
-        f"include/triton_jit/backends/{backend.lower()}_backend.h",
         "lib/libtriton_jit.so",
         "share/triton_jit/scripts/standalone_compile.py",
     ]
@@ -43,15 +41,17 @@ def _populate_jit_tree(prefix, backend, with_fmt=True):
 
 
 class BuildTest(unittest.TestCase):
-    def test_backend_override_is_independent(self):
-        with patch.dict(os.environ, {"FLAGGEMS_BACKEND": "cambricon"}, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "FLAGGEMS_VLLM_CPP_BACKEND"):
-                setup_cpp.selected_backend()
-            os.environ["FLAGGEMS_VLLM_CPP_BACKEND"] = "cuda"
-            self.assertEqual(setup_cpp.selected_backend(), "CUDA")
+    def test_explicit_mlu_build(self):
+        with patch.dict(os.environ, {"FLAGGEMS_BACKEND": "other"}, clear=True):
+            for backend in ("", "other"):
+                os.environ["FLAGGEMS_VLLM_CPP_BACKEND"] = backend
+                with self.assertRaisesRegex(
+                    RuntimeError, "FLAGGEMS_VLLM_CPP_BACKEND=MLU"
+                ):
+                    setup_cpp.check_mlu_backend()
             os.environ["FLAGGEMS_VLLM_CPP_BACKEND"] = "mlu"
-            self.assertEqual(setup_cpp.selected_backend(), "MLU")
-            self.assertEqual(os.environ["FLAGGEMS_BACKEND"], "cambricon")
+            setup_cpp.check_mlu_backend()
+            self.assertEqual(os.environ["FLAGGEMS_BACKEND"], "other")
 
     def test_triton_parse(self):
         self.assertFalse(setup_cpp.triton_ge_3p5("3.4.0+mlu2.1.1"))
@@ -68,22 +68,23 @@ class BuildTest(unittest.TestCase):
                     lookup.return_value.locate_file.return_value = root
                     lookup.return_value.version = "1.2.3+local1"
                     with self.assertRaisesRegex(RuntimeError, "backend_utils.h"):
-                        setup_cpp.native_package("MLU")
+                        setup_cpp.native_package()
                     lookup.assert_called_once_with("flag-gems-cpp-mlu")
 
                     header = root / "include/flag_gems/backend_utils.h"
                     header.parent.mkdir(parents=True, exist_ok=True)
                     header.touch()
                     with self.assertRaisesRegex(RuntimeError, "libtriton_jit.so"):
-                        setup_cpp.native_package("MLU")
+                        setup_cpp.native_package()
 
-                    _populate_jit_tree(root, "CUDA")
+                    _populate_jit_tree(root)
                     with self.assertRaisesRegex(RuntimeError, "mlu_backend.h"):
-                        setup_cpp.native_package("MLU")
+                        setup_cpp.native_package()
 
+                    (root / "include/triton_jit/backends").mkdir()
                     (root / "include/triton_jit/backends/mlu_backend.h").touch()
                     self.assertEqual(
-                        setup_cpp.native_package("MLU"),
+                        setup_cpp.native_package(),
                         (root.resolve(), "flag-gems-cpp-mlu==1.2.3+local1"),
                     )
 
@@ -92,53 +93,11 @@ class BuildTest(unittest.TestCase):
             root = Path(folder)
             (root / "include/flag_gems").mkdir(parents=True)
             (root / "include/flag_gems/backend_utils.h").touch()
-            _populate_jit_tree(root, "IX", with_fmt=False)
+            _populate_jit_tree(root, with_fmt=False)
             with patch.object(metadata, "distribution") as lookup:
                 lookup.return_value.locate_file.return_value = root
                 with self.assertRaisesRegex(RuntimeError, "include/fmt/core.h"):
-                    setup_cpp.native_package("IX")
-
-    def test_cuda_development_sdk(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder).resolve()
-            sdk = root / "cuda"
-            for subdir in ("lib", "include", "cuda/include/crt", "cuda/lib64/stubs"):
-                (root / subdir).mkdir(parents=True)
-            for name in ("cuda.h", "cuda_runtime_api.h", "crt/host_defines.h"):
-                (sdk / "include" / name).touch()
-            (sdk / "lib64/libcudart.so").touch()
-            (sdk / "lib64/stubs/libcuda.so").touch()
-            with patch.dict(os.environ, {"CUDA_PATH": str(sdk)}, clear=True):
-                _, inc, libs, rpath = setup_cpp.resolve_build_paths("CUDA", root)
-            self.assertEqual(inc, [root / "include", sdk / "include"])
-            self.assertIn(sdk / "lib64/stubs", libs)
-            self.assertEqual(rpath, "$ORIGIN/../flag_gems/lib")
-            self.assertEqual(
-                setup_cpp._cuda_libraries(sdk, libs, "13.0"), ["cudart", "cuda"]
-            )
-
-    def test_cuda_runtime_image(self):
-        with tempfile.TemporaryDirectory() as folder:
-            sdk = Path(folder).resolve()
-            headers = sdk / "triton/backends/nvidia/include"
-            (headers / "crt").mkdir(parents=True)
-            for name in ("cuda.h", "cuda_runtime_api.h", "crt/host_defines.h"):
-                (headers / name).touch()
-            spec = types.SimpleNamespace(origin=str(sdk / "triton/__init__.py"))
-            with patch.object(setup_cpp, "find_spec", return_value=spec):
-                self.assertEqual(setup_cpp._cuda_include(sdk), headers)
-            libs = [sdk / "lib64"]
-            libs[0].mkdir()
-            (sdk / "compat").mkdir()
-            (sdk / "compat/libcuda.so.1").touch()
-            (libs[0] / "libcudart.so.13").touch()
-            self.assertEqual(
-                setup_cpp._cuda_libraries(sdk, libs, "13.0"),
-                [":libcudart.so.13", ":libcuda.so.1"],
-            )
-            self.assertIn(sdk / "compat", libs)
-            with self.assertRaisesRegex(RuntimeError, "libcudart.so.12"):
-                setup_cpp._cuda_libraries(sdk, [libs[0]], "12.9")
+                    setup_cpp.native_package()
 
     def test_reject_wrong_stream(self):
         smoke.check_stream(17, 17)
@@ -146,69 +105,58 @@ class BuildTest(unittest.TestCase):
             smoke.check_stream(17, 0)
 
     def test_preload_compatibility(self):
-        native = types.SimpleNamespace(version="5.4.0.dev0+musa520")
-        versions = {"torch": "2.9.1+musa5.2.0", "flaggems-vllm": "0.3.0.dev1"}
+        native = types.SimpleNamespace(version="5.4.0.dev0+mlu472")
+        versions = {"torch": "2.11.0+cpu", "flaggems-vllm": "0.3.0.dev1"}
         info = {
-            "backend": "MUSA",
+            "backend": "MLU",
             "torch": versions["torch"],
             "flaggems_vllm": versions["flaggems-vllm"],
-            "native": "flag-gems-cpp-musa==5.4.0.dev0+musa520",
+            "native": f"flag-gems-cpp-mlu=={native.version}",
             "cxx11_abi": 1,
         }
         with patch.object(smoke, "version", side_effect=versions.__getitem__):
-            smoke.check_build(info, "MUSA", native, 1)
+            smoke.check_build(info, native, 1)
             with self.assertRaisesRegex(RuntimeError, "cxx11_abi mismatch"):
-                smoke.check_build(info, "MUSA", native, 0)
-            with self.assertRaisesRegex(RuntimeError, "torch mismatch"):
-                smoke.check_build(dict(info, torch="2.9.1+cpu"), "MUSA", native, 1)
-            native.version = "5.4.0.dev0+musa434compat"
-            with self.assertRaisesRegex(RuntimeError, "native mismatch"):
-                smoke.check_build(info, "MUSA", native, 1)
+                smoke.check_build(info, native, 0)
+            for key in ("backend", "torch", "native", "flaggems_vllm"):
+                with self.subTest(key=key), self.assertRaisesRegex(
+                    RuntimeError, f"{key} mismatch"
+                ):
+                    smoke.check_build({**info, key: "other"}, native, 1)
 
-    def test_mlu_and_npu_path_fallbacks(self):
+    def test_missing_sdk_and_plugin(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "NEUWARE_HOME"):
+                setup_cpp.resolve_build_paths(Path("."))
+            os.environ["NEUWARE_HOME"] = "/neuware"
+            with patch.object(setup_cpp, "find_spec", return_value=None) as lookup:
+                with self.assertRaisesRegex(RuntimeError, "torch_mlu"):
+                    setup_cpp.resolve_build_paths(Path("."))
+                lookup.assert_called_once_with("torch_mlu")
+
+    def test_mlu_build_paths(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = (Path(folder) / "flag_gems").resolve()
-            (root / "include").mkdir(parents=True)
-            (root / "lib").mkdir(parents=True)
-
-            mlu_sdk = Path(folder) / "neuware"
-            (mlu_sdk / "include").mkdir(parents=True)
-            (mlu_sdk / "lib64").mkdir(parents=True)
-            mlu_pkg = Path(folder) / "site-packages/torch_mlu"
-            nested_mlu = (mlu_pkg / "csrc/include/torch_mlu").resolve()
-            nested_mlu.mkdir(parents=True)
-            (mlu_pkg / "csrc/lib").mkdir(parents=True)
-            fake_spec = types.SimpleNamespace(origin=str(mlu_pkg / "__init__.py"))
-
-            with patch.dict(os.environ, {"NEUWARE_HOME": str(mlu_sdk)}, clear=True):
-                with patch.object(setup_cpp, "find_spec", return_value=fake_spec):
-                    _, includes, _, rpath = setup_cpp.resolve_build_paths(
-                        "MLU",
-                        root,
-                    )
-                    self.assertIn(nested_mlu, includes)
-                    self.assertEqual(rpath, "$ORIGIN/../flag_gems/lib")
-
-            npu_sdk = Path(folder) / "ascend"
-            cann_home = Path(folder) / "cann"
-            arch = f"{platform.machine()}-linux"
-            (npu_sdk / "include").mkdir(parents=True)
-            (npu_sdk / "lib64").mkdir(parents=True)
-            cann_rt = (cann_home / arch / "pkg_inc/runtime/runtime").resolve()
-            cann_rt.mkdir(parents=True)
-            npu_pkg = Path(folder) / "site-packages/torch_npu"
-            (npu_pkg / "include").mkdir(parents=True)
-            (npu_pkg / "lib").mkdir(parents=True)
-            npu_spec = types.SimpleNamespace(origin=str(npu_pkg / "__init__.py"))
-
-            npu_env = {
-                "ASCEND_TOOLKIT_HOME": str(npu_sdk),
-                "CANN_HOME": str(cann_home),
-            }
-            with patch.dict(os.environ, npu_env, clear=True):
-                with patch.object(setup_cpp, "find_spec", return_value=npu_spec):
-                    _, includes, _, _ = setup_cpp.resolve_build_paths(
-                        "NPU",
-                        root,
-                    )
-                    self.assertIn(cann_rt, includes)
+            root = Path(folder).resolve() / "flag_gems"
+            sdk = root.parent / "neuware"
+            plugin = root.parent / "torch_mlu"
+            nested = plugin / "csrc/include/torch_mlu"
+            for directory in (
+                root / "include",
+                root / "lib",
+                sdk / "include",
+                sdk / "lib",
+                nested,
+                plugin / "csrc/lib",
+            ):
+                directory.mkdir(parents=True)
+            spec = types.SimpleNamespace(origin=str(plugin / "__init__.py"))
+            with patch.dict(
+                os.environ, {"NEUWARE_HOME": str(sdk)}, clear=True
+            ), patch.object(setup_cpp, "find_spec", return_value=spec):
+                _, includes, libraries, rpath = setup_cpp.resolve_build_paths(root)
+                self.assertIn(nested, includes)
+                self.assertIn(sdk / "lib", libraries)
+                self.assertIn(plugin / "csrc/lib", libraries)
+                self.assertEqual(rpath, "$ORIGIN/../flag_gems/lib")
+                (sdk / "lib64").mkdir()
+                self.assertIn(sdk / "lib64", setup_cpp.resolve_build_paths(root)[2])

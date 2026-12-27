@@ -23,16 +23,13 @@ from unittest.mock import patch
 
 def check(backend, mode):
     import torch
-    from smoke import _DEVICES
+    import torch_mlu  # noqa: F401
 
-    device, vendor = _DEVICES[backend]
-    if device != "cuda":
-        importlib.import_module("torch_" + device)
-    api = getattr(torch, device)
     os.environ["FLAGGEMS_VLLM_USE_CPP"] = "0" if mode == "off" else "1"
     import flaggems_vllm as gems
 
-    assert gems.vendor_name == vendor
+    api = torch.mlu
+    assert gems.vendor_name == "cambricon"
     module = importlib.import_module("flaggems_vllm.ops.cast_sigmoid")
     op = gems.cast_sigmoid
     if mode != "on":
@@ -67,7 +64,7 @@ def check(backend, mode):
 
     def compare(host, **kwargs):
         nonlocal count
-        x = host.to(device)
+        x = host.to("mlu")
         result = op(x=x, **kwargs)
         assert result.shape == x.shape and result.device == x.device
         assert result.is_contiguous()
@@ -102,12 +99,12 @@ def check(backend, mode):
             compare(torch.randn(17, 129, dtype=torch.bfloat16), out_dtype=torch.float32)
         stream.synchronize()
 
-    x = torch.ones(8, device=device)
+    x = torch.ones(8, device="mlu")
     for args in (
         ("invalid",),
         (torch.ones(1),),
         (torch.empty(1, device="meta"),),
-        (torch.empty([1] * 9, device=device),),
+        (torch.empty([1] * 9, device="mlu"),),
         (x.int(),),
         (x, torch.int32),
         (x, None, torch.float16),
@@ -149,7 +146,7 @@ def check(backend, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend")
+    parser.add_argument("backend", choices=["MLU"])
     parser.add_argument("mode", choices=("on", "off", "missing"))
     args = parser.parse_args()
     check(args.backend, args.mode)

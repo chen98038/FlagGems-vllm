@@ -36,20 +36,17 @@ def measure(op, x, out_dtype, count, sync):
 
 def benchmark(backend, rounds):
     import torch
-    from smoke import _DEVICES
+    import torch_mlu  # noqa: F401
 
-    device, vendor = _DEVICES[backend]
-    if device != "cuda":
-        importlib.import_module("torch_" + device)
     os.environ["FLAGGEMS_VLLM_USE_CPP"] = "1"
     import flaggems_vllm as gems
     from flaggems_vllm import _cpp_ops
 
-    api = getattr(torch, device)
+    api = torch.mlu
     module = importlib.import_module("flaggems_vllm.ops.cast_sigmoid")
     native = gems.cast_sigmoid
     original = module.cast_sigmoid
-    assert gems.vendor_name == vendor and native is _cpp_ops.cast_sigmoid
+    assert gems.vendor_name == "cambricon" and native is _cpp_ops.cast_sigmoid
     assert original is not native
     torch.manual_seed(42)
     shapes = (
@@ -62,7 +59,7 @@ def benchmark(backend, rounds):
         (1048576,),
     )
     for shape in shapes:
-        x = torch.randn(shape, dtype=torch.bfloat16, device=device)
+        x = torch.randn(shape, dtype=torch.bfloat16, device="mlu")
         ref = x.cpu().float().sigmoid()
         count = 100 if x.numel() < 1048576 else (40 if x.numel() == 1048576 else 10)
         # Preserve Python's original launch policy. Exclude all cold work.
@@ -104,7 +101,7 @@ def benchmark(backend, rounds):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend")
+    parser.add_argument("backend", choices=["MLU"])
     parser.add_argument("--rounds", type=int, default=11)
     args = parser.parse_args()
     benchmark(args.backend, args.rounds)

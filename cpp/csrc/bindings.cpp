@@ -21,9 +21,7 @@
 
 void bind_cast_sigmoid(pybind11::module_& m);
 
-#ifdef BACKEND_MLU
 void bind_mlu_ops(pybind11::module_& m);
-#endif
 
 namespace {
 std::uintptr_t current_stream(const at::Tensor& input) {
@@ -67,19 +65,7 @@ std::uintptr_t smoke_copy(const at::Tensor& src,
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-#if defined(BACKEND_CUDA)
-  m.attr("backend") = "CUDA";
-#elif defined(BACKEND_IX)
-  m.attr("backend") = "IX";
-#elif defined(BACKEND_MUSA)
-  m.attr("backend") = "MUSA";
-#elif defined(BACKEND_NPU)
-  m.attr("backend") = "NPU";
-#elif defined(BACKEND_MLU)
   m.attr("backend") = "MLU";
-#else
-#error "Missing FlagGems-vllm backend"
-#endif
 #ifdef _GLIBCXX_USE_CXX11_ABI
   constexpr int abi = _GLIBCXX_USE_CXX11_ABI;
   const auto torch_c = pybind11::module_::import("torch").attr("_C");
@@ -89,9 +75,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("cxx11_abi") = abi;
 #endif
   bind_cast_sigmoid(m);
-#ifdef BACKEND_MLU
   bind_mlu_ops(m);
-#endif
   m.def("_jit_script_dir", [] { return triton_jit::get_script_dir().string(); });
   m.def("_current_stream", &current_stream, pybind11::arg("input"));
   m.def("_smoke_copy",

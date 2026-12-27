@@ -24,11 +24,7 @@ namespace py = pybind11;
 
 namespace {
 bool supported(const at::Tensor& x) {
-#if defined(BACKEND_CUDA) || defined(BACKEND_IX)
-  if (!x.is_cuda()) return false;
-#else
   if (!x.is_privateuseone()) return false;
-#endif
   return x.layout() == at::kStrided && !x.is_nested() && !x.requires_grad() &&
          !x.is_neg() && x.dim() <= 8 &&
          (x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16 ||
@@ -45,38 +41,15 @@ at::Tensor cast_sigmoid(const at::Tensor& x, at::ScalarType dtype,
   const auto stream = flag_gems::backend::getCurrentStream(x.device());
   const auto raw = flag_gems::backend::getRawStream(stream);
   // The JIT sees the same Triton math as Python, without running LibTuner.
-#if defined(BACKEND_NPU)
-  constexpr auto kernel = "_cast_sigmoid_grid_stride_kernel";
-  static const unsigned cores = py::module_::import("triton.runtime")
-                                    .attr("driver").attr("active").attr("utils")
-                                    .attr("get_aivector_core_num")().cast<unsigned>();
-  TORCH_CHECK(cores > 0, "cast_sigmoid requires Ascend vector cores");
-#else
   constexpr auto kernel = "_cast_sigmoid_kernel";
-#endif
   static const auto& fn = triton_jit::TritonJITFunction::get_instance(source, kernel);
-#if defined(BACKEND_MLU)
   // MLU multiplies grid_x by num_warps before checking its 65535 limit.
   constexpr int block = 8192;
   constexpr unsigned warps = 1, stages = 1;
   constexpr int64_t limit = (65535 / warps) * block;
-#else
-  // Keep the int32 element count and rounded tile offsets in range.
-  constexpr int64_t limit = 1LL << 30;
-#if defined(BACKEND_NPU)
-  constexpr int block = 8192;
-  constexpr unsigned warps = 4, stages = 1;
-#else
-  constexpr int block = 1024;
-  constexpr unsigned warps = 4, stages = 2;
-#endif
-#endif
 
   auto launch = [&](const at::Tensor& src, const at::Tensor& dst, int64_t size) {
-    auto grid = static_cast<unsigned>((size + block - 1) / block);
-#if defined(BACKEND_NPU)
-    grid = std::min(grid, cores);
-#endif
+    const auto grid = static_cast<unsigned>((size + block - 1) / block);
     fn(raw, grid, 1U, 1U, warps, stages, src, dst, static_cast<int>(size), block);
   };
   if (n <= limit) {
@@ -97,12 +70,7 @@ void bind_cast_sigmoid(py::module_& m) {
   auto op = py::module_::import("flaggems_vllm.ops.cast_sigmoid");
   auto torch = py::module_::import("torch");
   py::object api = py::module_::import("flaggems_vllm.runtime").attr("torch_device_fn");
-#if defined(BACKEND_NPU)
-  const auto source_module = py::module_::import("flaggems_vllm._cpp_npu");
-#else
-  const auto& source_module = op;
-#endif
-  const std::string source = source_module.attr("__file__").cast<std::string>();
+  const std::string source = op.attr("__file__").cast<std::string>();
   const py::object fallback = op.attr("cast_sigmoid");
   const py::object tensor = torch.attr("Tensor");
   const py::object fp16 = torch.attr("float16");

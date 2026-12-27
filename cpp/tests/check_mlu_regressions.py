@@ -6,6 +6,7 @@ import importlib
 import inspect
 import os
 import pickle
+import sys
 from multiprocessing.reduction import ForkingPickler
 
 import torch
@@ -249,10 +250,19 @@ if __name__ == "__main__":
     print("DEVICE", torch.mlu.get_device_properties(0), g.__file__, ENABLED)
     with torch.no_grad():
         check_api()
-        check_groups()
-        check_small_scales()
-        check_large_fp8()
-        check_routing()
+        if ENABLED:
+            check_groups()
+            check_small_scales()
+            check_large_fp8()
+            check_routing()
+        else:
+            # The stock Python launchers retain their device support limits.
+            # Importing the package must not load any of the private kernels.
+            assert not any(
+                key.startswith("flaggems_vllm._cpp_mlu") for key in sys.modules
+            )
+            assert "flaggems_vllm._cpp_ops" not in sys.modules
+            print("PASS_ORIGINAL_DISPATCH")
         check_gumbel()
         check_parameters()
     torch.mlu.synchronize()

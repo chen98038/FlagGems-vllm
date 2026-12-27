@@ -15,15 +15,11 @@
 # Adapted from vLLM v0.20.2:
 # csrc/cache_kernels.cu::indexer_k_quant_and_cache_kernel
 
-import logging
-
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm.utils.triton_version_utils import has_tle_range_loop_vectorize
-
-logger = logging.getLogger(__name__)
 
 _HAS_TLE_RANGE_LOOP_VECTORIZE = has_tle_range_loop_vectorize()
 
@@ -172,7 +168,6 @@ def indexer_k_quant_and_cache(
     quant_block_size,
     scale_fmt,
 ):
-    logger.debug("GEMS INDEXER_K_QUANT_AND_CACHE")
     num_blocks = kv_cache.shape[0]
     head_dim = k.shape[-1]
     num_tokens = slot_mapping.shape[0]
@@ -185,42 +180,6 @@ def indexer_k_quant_and_cache(
     fp8_dtype = _get_fp8_dtype()
     kv_cache_value = kv_cache_flat[:, : block_size * head_dim].view(fp8_dtype)
     kv_cache_scale = kv_cache_flat[:, block_size * head_dim :].view(torch.float32)
-    if (
-        k.device.type == "mlu"
-        and k.device == kv_cache.device == slot_mapping.device
-        and fp8_dtype == torch.float8_e4m3fn
-        and k.dtype in (torch.float16, torch.bfloat16)
-        and k.shape == (num_tokens, 128)
-        and k.is_contiguous()
-        and kv_cache.dtype == torch.uint8
-        and kv_cache.shape == (num_blocks, block_size, 132)
-        and kv_cache.is_contiguous()
-        and slot_mapping.ndim == 1
-        and slot_mapping.is_contiguous()
-        and slot_mapping.dtype == torch.int64
-        and quant_block_size == 128
-        and scale_fmt == "ue8m0"
-        and 0 < block_size <= 128
-        and 0 < num_tokens
-        and max(k.numel(), kv_cache.numel()) < 1 << 30
-    ):
-        from flaggems_vllm._cpp_mlu_fp8 import _cache
-
-        tiles = triton.cdiv(num_tokens, 16383)
-        with torch.mlu.device(k.device):
-            _cache[(triton.cdiv(num_tokens, tiles), tiles)](
-                k,
-                kv_cache,
-                kv_cache_scale,
-                slot_mapping,
-                num_blocks,
-                num_tokens,
-                block_size,
-                num_warps=1,
-                num_stages=1,
-            )
-        return
-
     num_tokens_pad = triton.next_power_of_2(num_tokens)
     _indexer_k_quant_and_cache_kernel[(num_tokens, triton.cdiv(num_quant_blocks, 4))](
         k,

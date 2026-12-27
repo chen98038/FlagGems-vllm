@@ -67,15 +67,22 @@ import check_mlu_dispatch
 
 check_mlu_dispatch.main("enabled" if os.environ["FLAGGEMS_VLLM_USE_CPP"] == "1" else "disabled")
 runpy.run_path("cpp/tests/check_mlu_regressions.py", run_name="__main__")
-sys.exit(pytest.main([
+cases = [
     "-q", "-o", "pythonpath=", "-p", "no:cacheprovider", "--quick",
     "tests/test_rejection_sampler.py::test_rejection_sample_backend_dispatch",
     "tests/test_fused_recurrent_kda_fwd.py::test_baseline_perf_cases",
-    "tests/test_per_token_group_quant_fp8.py::test_per_token_group_quant_fp8",
-    "tests/test_grouped_topk.py::test_grouped_topk_deepseek_v3_2",
-    "tests/test_grouped_topk.py::test_grouped_topk_single_group_strided_ties",
-    "tests/test_grouped_topk.py::test_grouped_topk_generic_sigmoid_precision",
-]))
+]
+# The unmodified Python launchers lack the MLU routing and FP8 paths.
+# Test those paths through the extension and keep disabled-mode coverage
+# of the public API and the original callable identities.
+if os.environ["FLAGGEMS_VLLM_USE_CPP"] == "1":
+    cases.extend([
+        "tests/test_per_token_group_quant_fp8.py::test_per_token_group_quant_fp8",
+        "tests/test_grouped_topk.py::test_grouped_topk_deepseek_v3_2",
+        "tests/test_grouped_topk.py::test_grouped_topk_single_group_strided_ties",
+        "tests/test_grouped_topk.py::test_grouped_topk_generic_sigmoid_precision",
+    ])
+sys.exit(pytest.main(cases))
 PY
 done
 if [[ "${2:-}" != "--contracts-only" ]]; then

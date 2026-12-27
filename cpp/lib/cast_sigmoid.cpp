@@ -97,7 +97,12 @@ void bind_cast_sigmoid(py::module_& m) {
   auto op = py::module_::import("flaggems_vllm.ops.cast_sigmoid");
   auto torch = py::module_::import("torch");
   py::object api = py::module_::import("flaggems_vllm.runtime").attr("torch_device_fn");
-  const std::string source = op.attr("__file__").cast<std::string>();
+#if defined(BACKEND_NPU)
+  const auto source_module = py::module_::import("flaggems_vllm._cpp_npu");
+#else
+  const auto& source_module = op;
+#endif
+  const std::string source = source_module.attr("__file__").cast<std::string>();
   const py::object fallback = op.attr("cast_sigmoid");
   const py::object tensor = torch.attr("Tensor");
   const py::object fp16 = torch.attr("float16");

@@ -46,7 +46,11 @@ if not utils.QUICK_MODE:
 def test_cast_sigmoid(shape, dtype):
     x = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
     snapshot = x.clone()
-    snapshot_ref = utils.to_reference(snapshot)
+    snapshot_ref = (
+        utils.to_reference(snapshot)
+        if flaggems_vllm.vendor_name == "enflame"
+        else snapshot
+    )
 
     res = flaggems_vllm.cast_sigmoid(x)
 
@@ -63,7 +67,7 @@ def test_cast_sigmoid(shape, dtype):
 def test_cast_sigmoid_vllm_fp32_form(shape, in_dtype):
     """vLLM's _cast_sigmoid: FP16/BF16 input, FP32 output."""
     x = torch.randn(shape, dtype=in_dtype, device=flaggems_vllm.device)
-    ref_x = utils.to_reference(x)
+    ref_x = utils.to_reference(x) if flaggems_vllm.vendor_name == "enflame" else x
 
     res = flaggems_vllm.cast_sigmoid(x, out_dtype=torch.float32)
 

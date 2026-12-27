@@ -27,20 +27,6 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _MAX_RANK = 8
 
 
-@triton.jit
-def _cast_sigmoid_tile(x_ptr, y_ptr, N, pid, BLOCK_SIZE: tl.constexpr):
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < N
-
-    # exp2 only accepts FP32/FP64 on the supported backends, so the sigmoid is
-    # always evaluated in FP32 and cast once on the way out.
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    # 1 / (1 + exp(-x)) == 1 / (1 + exp2(-x * log2(e))); exp2 maps directly to
-    # the SFU instruction and the multiply folds into the argument.
-    y = 1.0 / (1.0 + tl.math.exp2(-x * 1.4426950408889634))
-    tl.store(y_ptr + offsets, y.to(y_ptr.dtype.element_ty), mask=mask)
-
-
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("cast_sigmoid"),
@@ -57,15 +43,16 @@ def _cast_sigmoid_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    _cast_sigmoid_tile(x_ptr, y_ptr, N, pid, BLOCK_SIZE)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < N
 
-
-@triton.jit
-def _cast_sigmoid_grid_stride_kernel(x_ptr, y_ptr, N, BLOCK_SIZE: tl.constexpr):
-    # The Ascend JIT launcher maps grid size directly to physical blocks.
-    # Reuse each block across tiles instead of submitting a large grid.
-    for pid in range(tl.program_id(0), tl.cdiv(N, BLOCK_SIZE), tl.num_programs(0)):
-        _cast_sigmoid_tile(x_ptr, y_ptr, N, pid.to(tl.int64), BLOCK_SIZE)
+    # exp2 only accepts FP32/FP64 on the supported backends, so the sigmoid is
+    # always evaluated in FP32 and cast once on the way out.
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    # 1 / (1 + exp(-x)) == 1 / (1 + exp2(-x * log2(e))); exp2 maps directly to
+    # the SFU instruction and the multiply folds into the argument.
+    y = 1.0 / (1.0 + tl.math.exp2(-x * 1.4426950408889634))
+    tl.store(y_ptr + offsets, y.to(y_ptr.dtype.element_ty), mask=mask)
 
 
 def cast_sigmoid(

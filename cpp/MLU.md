@@ -45,6 +45,23 @@ that module lets pickle and multiprocessing resolve the native adapter
 without replacing the launcher. Workers receiving these functions must
 load the same wheel pair and enable C++ before unpickling.
 
+## Isolation and import requirements
+
+The bindings use the original operator sources as read-only inputs. The existing
+kernel files remain unchanged. The public Python launchers and direct module
+imports keep their original device limitations. In particular, turning off
+the extension restores the original routing and FP8 behavior, including
+unsupported conversions on the MLU590. The private Triton modules are only
+used by native paths and their explicit tests.
+
+Two package initializers handle MLU import requirements. The Cambricon
+descriptor resolves the existing FlagGems core count on demand. Some
+Cambricon Triton builds reject the prefill module's `noinline=True` helper
+during import. In that case, `compute_topk_scores`, `top_k_per_row_decode`
+and `top_k_per_row_prefill` report `NotImplementedError` when called. These
+three APIs are outside the 39 bindings. A compatible compiler or the
+separate backend import fix restores their regular exports.
+
 ## Supported cases
 
 The table describes the primary paths. The checks in [lib/mlu](lib/mlu)
@@ -102,15 +119,13 @@ compile. Three FP8 paths store the E4M3FN encoding via byte views and reuse
 the repository's software encoder. The MLU routing path avoids packed INT64
 ranking. The sampler uses explicit 32-bit halves of the generator state. A singleton
 seed or position with non-unit stride uses the original implementation.
-Per-token quantization iterates over groups with a bounded launch grid in
-both modes. The default FP32 path normalizes with the rounded stored scale.
+Native per-token quantization iterates over groups with a bounded launch grid. The default FP32 path normalizes with the rounded stored scale.
 If that scale underflows to zero, nonzero values saturate and zeros stay
 zero. The original magnitudes cannot be recovered from a zero scale.
 UE8M0 uses a positive scale floor.
 
 Grouped routing, indexer cache updates and inverse RoPE split long token
-ranges across grid dimensions so X never exceeds 16383. Both dispatch
-modes use the same MLU kernels for the supported layouts. Routing preserves
+ranges across grid dimensions so X never exceeds 16383. The native path preserves
 FP32 selection for the original fast shapes and the input-precision
 rounding of the generic sigmoid path for larger configurations.
 
@@ -133,13 +148,19 @@ FLAGGEMS_VLLM_USE_CPP=0 python cpp/tests/check_mlu_regressions.py
 
 The benchmark checks outputs and mutations against independent references on
 a separate stream, then measures warm public calls. It alternates nine pairs
-of 32 calls and excludes input restoration from timing. All baselines call the original Python
-entry in its defining module. Grouped routing, indexer cache, inverse RoPE
-and per-token group quantization share their MLU kernels with the native
-path. Report these four separately from unchanged Python comparisons.
+of 32 calls and excludes input restoration from timing. For 35 operators,
+the timing baseline calls the original Python entry. For grouped routing,
+indexer cache, inverse RoPE and per-token group quantization, the test-only
+[launchers](tests/mlu_launchers.py) invoke the same private Triton kernels
+from Python. The benchmark labels these four results `adapter`. Report
+their launch overhead separately from the `original` comparisons. Both
+groups use independent correctness references.
 The scripts do not estimate model throughput or certify all input combinations.
-Regression checks cover very small FP32 scales, row counts on both sides of
-the grid limit, padded and reversed slots, strided scores and serialization.
+Native regression checks cover very small FP32 scales, row counts on both
+sides of the grid limit, padded and reversed slots, strided scores and
+serialization. With the extension off, checks verify all original callable
+identities and the absence of private kernel imports. Tests for the MLU-only
+routing and FP8 paths run with the extension enabled.
 
 The existing Cambricon CI job runs the wheel checks when selected by the
 repository's vendor workflow. It uses an installed FlagGems native package or

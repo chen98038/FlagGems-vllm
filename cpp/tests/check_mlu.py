@@ -12,6 +12,7 @@ import traceback
 
 import torch
 import torch_mlu  # noqa: F401
+from mlu_launchers import LAUNCHERS
 
 import flaggems_vllm as g
 from flaggems_vllm import _cpp_ops as native
@@ -405,15 +406,6 @@ def sample(name, m, dtype):
     raise KeyError(name)
 
 
-# The MLU Python entry points for these ops share the compatible Triton kernels.
-SHARED_KERNELS = {
-    "per_token_group_quant_fp8",
-    "grouped_topk",
-    "indexer_k_quant_and_cache",
-    "fused_inv_rope_fp8_quant",
-}
-
-
 def verify_alignment(actual, ids):
     tokens, experts, end = (a.cpu() for a in actual)
     n = end.item()
@@ -457,7 +449,7 @@ def run(name, m, dtype, bench, native_only=False):
     fn = getattr(g, name)
     assert fn.__cpp_impl__ is getattr(native, name)
     mod = importlib.import_module("flaggems_vllm.ops." + native._mlu_modules[name])
-    ref = getattr(mod, name)
+    ref = LAUNCHERS.get(name, getattr(mod, name))
     host, expected, writes = sample(name, m, dtype)
     kw = host.pop() if isinstance(host[-1], dict) else {}
     args = [t.to("mlu") if torch.is_tensor(t) else t for t in host]
@@ -503,7 +495,7 @@ def run(name, m, dtype, bench, native_only=False):
         m=m,
         dtype=str(next(t.dtype for t in host if torch.is_tensor(t))),
         native=True,
-        baseline="shared" if name in SHARED_KERNELS else "original",
+        baseline="adapter" if name in LAUNCHERS else "original",
     )
     if bench:
         # Both paths use the same data and number of operator calls.

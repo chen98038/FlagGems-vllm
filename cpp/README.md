@@ -90,7 +90,9 @@ input dtype. Tensor subclasses, gradients, detected tracing or capture, and
 unsupported arguments go to the original Python implementation before launch.
 An error during a native launch propagates without a second attempt.
 
-The native path reuses the installed Triton math with static launch parameters.
+The native path uses static launch parameters. On NPU, a private
+`_cpp_npu.py` entry handles the bounded launch grid. Other backends use
+the existing `_cast_sigmoid_kernel` directly.
 It still JIT-compiles on a cache miss. It does not benchmark candidate configs.
 The Python path retains its existing LibTuner behavior.
 

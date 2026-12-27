@@ -316,7 +316,7 @@ def per_token_group_quant_fp8(
     column_major_scales: bool = False,
     scale_ue8m0: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    logger.debug("GEMS PER_TOKEN_GROUP_QUANT_FP8")
+    logger.debug("GEMS PER TOKEN GROUP QUANT FP8")
     fp8_dtype = SUPPORTED_FP8_DTYPE if dtype is None else dtype
     assert x.shape[-1] % group_size == 0, (
         f"the last dimension of `x` {x.shape[-1]} must be divisible "
@@ -338,35 +338,6 @@ def per_token_group_quant_fp8(
     else:
         shape = x.shape[:-1] + (x.shape[-1] // group_size,)
         x_s = torch.empty(shape, device=x.device, dtype=torch.float32)
-
-    if (
-        x.device.type == "mlu"
-        and fp8_dtype in (torch.float32, torch.float8_e4m3fn)
-        and x.ndim == 2
-        and x.is_contiguous()
-        and not column_major_scales
-        and 0 < group_size <= 8192
-        and group_size & (group_size - 1) == 0
-    ):
-        from flaggems_vllm._cpp_mlu_fp8 import _quant
-
-        if num_groups:
-            fp32 = fp8_dtype == torch.float32
-            target = x_q if fp32 else x_q.view(torch.uint8)
-            with torch.mlu.device(x.device):
-                _quant[(min(num_groups, 16383),)](
-                    x,
-                    target,
-                    x_s,
-                    eps,
-                    num_groups,
-                    group_size,
-                    scale_ue8m0,
-                    fp32,
-                    num_warps=1,
-                    num_stages=1,
-                )
-        return x_q, x_s
 
     block = triton.next_power_of_2(group_size)
     num_warps = min(max(block // 256, 1), 8)

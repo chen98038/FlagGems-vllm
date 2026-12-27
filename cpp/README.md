@@ -2,7 +2,8 @@
 
 The Python package works on its own. This separate Linux wheel adds
 `flaggems_vllm._cpp_ops` for one backend. It provides an opt-in Pybind11 binding for
-`flaggems_vllm.cast_sigmoid` and a small copy kernel for diagnostics. The legacy
+`flaggems_vllm.cast_sigmoid` and a small copy kernel for diagnostics. The MLU build also provides
+[39 operator bindings](MLU.md) for eager inference. The legacy
 `USE_C_EXTENSION` switch remains independent.
 
 ## Build
@@ -78,8 +79,8 @@ y = gems.cast_sigmoid(x, out_dtype=torch.float32)
 PY
 ```
 
-Only the top-level package API is rebound. Direct imports from the ops
-submodule keep the Python implementation. A vendor override takes precedence.
+For cast_sigmoid only the top-level API is rebound. The additional MLU
+operators also update matching package re-exports as described in [MLU.md](MLU.md). A vendor override takes precedence.
 If loading fails or the installed wheel does not match the build manifest, a
 warning identifies the problem and the original function stays in place.
 

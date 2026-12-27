@@ -23,7 +23,13 @@ from torch.utils.cpp_extension import BuildExtension
 
 # PEP 517 frontends need not put the source directory on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from setup_cpp import build_extension, native_package, selected_backend  # noqa: E402
+from setup_cpp import (  # noqa: E402
+    MLU_ABI,
+    build_extension,
+    native_package,
+    native_version,
+    selected_backend,
+)
 
 backend = selected_backend()
 root, native_requirement = native_package(backend)
@@ -41,6 +47,8 @@ class NativeBuild(BuildExtension):
             "native": native_requirement,
             "flaggems_vllm": python_version,
         }
+        if backend == "MLU":
+            info["mlu_abi"] = MLU_ABI
         binary = Path(self.get_ext_fullpath("flaggems_vllm._cpp_ops"))
         binary.with_name("_cpp_build.json").write_text(
             json.dumps(info, sort_keys=True) + "\n", encoding="utf-8"
@@ -49,7 +57,7 @@ class NativeBuild(BuildExtension):
 
 setup(
     name=f"flaggems-vllm-cpp-{backend.lower()}",
-    version=python_version,
+    version=native_version(python_version, backend),
     packages=[],
     install_requires=[f"flaggems-vllm=={python_version}", native_requirement],
     ext_modules=[build_extension(backend, root)],

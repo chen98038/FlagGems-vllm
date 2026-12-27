@@ -1738,7 +1738,7 @@ def grouped_topk(
     is_padding: Optional[torch.Tensor] = None,
 ):
     """Route scores; optional CUDA padding rows emit zero weights and -1 IDs."""
-    logger.debug("GEMS GROUPED TOPK")
+    logger.debug("GEMS GROUPED_TOPK")
     if scores.ndim != 2:
         raise ValueError("scores must be a 2D Tensor")
     num_tokens, num_experts = scores.shape
@@ -1792,6 +1792,50 @@ def grouped_topk(
             torch.empty(shape, device=scores.device, dtype=torch.float32),
             torch.empty(shape, device=scores.device, dtype=torch.int32),
         )
+    if (
+        scores.device.type == "mlu"
+        and not has_padding
+        and 1 <= n_group <= 8
+        and 1 <= topk_group <= min(n_group, 4)
+        and 1 <= topk <= min(16, topk_group * num_experts_per_group)
+        and num_experts <= 1024
+        and num_experts_per_group >= 2
+        and (n_group == 1 or num_experts_per_group & (num_experts_per_group - 1) == 0)
+        and scores.stride(1) == 1
+        and num_experts <= scores.stride(0) <= (1 << 30) // num_tokens
+        and bias.device == scores.device
+        and bias.is_contiguous()
+        and bias.dtype in (torch.float32, torch.float16, torch.bfloat16)
+    ):
+        from flaggems_vllm._cpp_mlu import _route
+
+        # Use the same stable ranking when the optional native wheel is absent.
+        shape = (num_tokens, topk)
+        weights = torch.empty(shape, device=scores.device, dtype=torch.float32)
+        indices = torch.empty(shape, device=scores.device, dtype=torch.int32)
+        tiles = triton.cdiv(num_tokens, 16383)
+        with torch.mlu.device(scores.device):
+            _route[(triton.cdiv(num_tokens, tiles), tiles)](
+                scores,
+                bias,
+                weights,
+                indices,
+                routed_scaling_factor,
+                num_tokens,
+                scores.stride(0),
+                num_experts,
+                triton.next_power_of_2(num_experts),
+                n_group,
+                topk_group,
+                topk,
+                renormalize,
+                scoring_func == 1,
+                is_single_group or is_multi_group,
+                num_warps=1,
+                num_stages=1,
+            )
+        return weights, indices
+
     if (
         runtime.device.vendor_name == "nvidia"
         and (

@@ -16,12 +16,61 @@
 
 import json
 import warnings
+from functools import update_wrapper
 from importlib import import_module
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
+from types import FunctionType
 
 import torch
+
+# The native package shares a Python version across revisions. Reject stale
+# wheels before dlopen, and verify the compiled revision and exports afterward.
+_MLU_ABI = 3
+_MLU_OPS = frozenset(
+    {
+        "combine_topk_swa_indices",
+        "compute_global_topk_indices_and_lens",
+        "expand_pools_and_append_tail",
+        "fused_add_rms_norm",
+        "fused_indexer_weight_scale",
+        "fused_inv_rope_fp8_quant",
+        "fused_kda_gate_chunk_cumsum",
+        "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
+        "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
+        "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+        "fused_kimi_k3_mla_key_concat_kv_cache_insert",
+        "fused_kimi_k3_mla_kv_concat",
+        "fused_mla_kv_concat",
+        "fused_q_kv_rmsnorm",
+        "fused_qk_norm_rope",
+        "fused_qk_rmsnorm_rope_gate",
+        "fused_recurrent_kda_fwd",
+        "gate_sigmoid_mul",
+        "gemma_rms_norm",
+        "grouped_topk",
+        "gumbel_sample",
+        "hc_combine",
+        "hc_expand",
+        "indexer_k_quant_and_cache",
+        "mhc_pre",
+        "mhc_pre_broadcast",
+        "moe_align_block_size",
+        "moe_sum",
+        "pack_seq_triton",
+        "pad_indexer_heads",
+        "per_token_group_quant_fp8",
+        "ple_gate",
+        "rejection_sample",
+        "silu_and_mul_quant",
+        "silu_and_mul_with_clamp",
+        "topk_softplus_sqrt",
+        "triton_ihc_post",
+        "triton_ihc_pre",
+        "unpack_seq_triton",
+    }
+)
 
 _BACKENDS = {
     "nvidia": "CUDA",
@@ -46,25 +95,77 @@ def _load_extension(backend):
         "flaggems_vllm": version("flaggems-vllm"),
         "cxx11_abi": int(torch._C._GLIBCXX_USE_CXX11_ABI),
     }
+    if backend == "MLU":
+        expected["mlu_abi"] = _MLU_ABI
     if not isinstance(info, dict) or any(info.get(k) != v for k, v in expected.items()):
         raise ImportError(f"incompatible native build: {info!r}, expected {expected!r}")
     ext = import_module("flaggems_vllm._cpp_ops")
     if ext.backend != backend or ext.cxx11_abi != expected["cxx11_abi"]:
         raise ImportError("native backend or Torch ABI mismatch")
+    if backend == "MLU":
+        modules = getattr(ext, "_mlu_modules", None)
+        if (
+            getattr(ext, "_mlu_abi", None) != _MLU_ABI
+            or not isinstance(modules, dict)
+            or modules.keys() != _MLU_OPS
+            or not all(callable(getattr(ext, name, None)) for name in _MLU_OPS)
+        ):
+            raise ImportError("incompatible MLU operator bindings")
     return ext
+
+
+def _public_entry(original, native):
+    # Keep inspect.signature, the defining module, annotations and its globals.
+    # The leaf module retains the unwrapped launcher for fallback and measurement.
+    def call(*args, **kwargs):
+        return native(*args, **kwargs)
+
+    entry = FunctionType(
+        call.__code__, original.__globals__, original.__name__, closure=call.__closure__
+    )
+    update_wrapper(entry, original)
+    # Pickle resolves functions by module and qualified name. Leave the
+    # original name bound to the Python launcher, including for factory ops.
+    entry.__qualname__ = "_cpp_" + original.__name__
+    entry.__cpp_impl__ = native
+    return entry
 
 
 def install_cpp_ops(namespace, vendor):
     backend = _BACKENDS.get(vendor)
     if not backend:
         return
-    from flaggems_vllm.ops.cast_sigmoid import cast_sigmoid
-
-    # A vendor override must keep its own launch policy.
-    if namespace.get("cast_sigmoid") is not cast_sigmoid:
-        return
     try:
-        namespace["cast_sigmoid"] = _load_extension(backend).cast_sigmoid
+        ext = _load_extension(backend)
+        # Only replace the original public entry, never a vendor override.
+        bindings = {"cast_sigmoid": "cast_sigmoid"}
+        if backend == "MLU":
+            bindings.update(ext._mlu_modules)
+        updates = {}
+        aliases = []
+        for name, module in bindings.items():
+            original = getattr(import_module(f"flaggems_vllm.ops.{module}"), name)
+            if namespace.get(name) is original:
+                native = getattr(ext, name)
+                if name == "cast_sigmoid":
+                    updates[name] = native
+                    continue
+                entry = _public_entry(original, native)
+                updates[name] = entry
+                aliases.append(
+                    (import_module(entry.__module__), entry.__qualname__, entry)
+                )
+                # Keep package re-exports consistent, but never replace overrides.
+                parts = module.split(".")[:-1]
+                for end in range(len(parts) + 1):
+                    package = import_module(
+                        ".".join(["flaggems_vllm.ops", *parts[:end]])
+                    )
+                    if getattr(package, name, None) is original:
+                        aliases.append((package, name, entry))
+        namespace.update(updates)
+        for package, name, entry in aliases:
+            setattr(package, name, entry)
     except (ImportError, OSError, ValueError, AttributeError, RuntimeError) as exc:
         warnings.warn(
             f"FlagGems-vllm C++ disabled for {vendor}: {exc}",

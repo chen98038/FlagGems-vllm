@@ -305,3 +305,24 @@ jobs:
           else
             bash "${TEST_SCRIPT}" "${BACKEND}" "${PR_ID}"
           fi
+
+      # Reuse the existing vendor selection and device preflight. Stock Python-only
+      # environments can opt in by pointing to a pair of matching local wheels.
+      - name: Check MLU native wheel and public dispatch
+        if: inputs.backend == 'cambricon-neuware472' && inputs.container_json == '""'
+        shell: bash
+        env:
+          FLAGGEMS_MLU_WHEEL_DIR: ${{ vars.FLAGGEMS_MLU_WHEEL_DIR }}
+        run: |
+          set -eo pipefail
+          source "${FLAGGEMS_VENV}/bin/activate"
+          if [[ -z "$FLAGGEMS_MLU_WHEEL_DIR" ]] && ! python -c 'from importlib.metadata import version; version("flag-gems-cpp-mlu")' 2>/dev/null; then
+            echo "::warning::MLU C++ coverage unavailable. Install flag-gems-cpp-mlu or configure FLAGGEMS_MLU_WHEEL_DIR."
+            ulimit -c 0
+            df -h .
+            export MLU_VISIBLE_DEVICES="${AVAILABLE_GPUS%%,*}"
+            export TRITON_CACHE_DIR="${RUNNER_TEMP}/mlu-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            FLAGGEMS_VLLM_USE_CPP=0 python cpp/tests/check_mlu_regressions.py
+          else
+            bash cpp/tests/run_mlu_ci.sh
+          fi

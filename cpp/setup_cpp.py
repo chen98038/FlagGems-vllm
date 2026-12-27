@@ -21,6 +21,17 @@ from importlib import metadata
 from importlib.util import find_spec
 from pathlib import Path
 
+# Increment together with _cpp_dispatch._MLU_ABI on incompatible changes.
+MLU_ABI = 3
+
+
+def native_version(python_version, backend):
+    if backend != "MLU":
+        return python_version
+    sep = "." if "+" in python_version else "+"
+    return f"{python_version}{sep}mluabi{MLU_ABI}"
+
+
 # Candidate SDK environment variables, primary SDK library directory, and
 # required device/driver libraries.
 _BACKENDS = {
@@ -210,9 +221,13 @@ def build_extension(backend, root):
         f"torch={torch.__version__} ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)} "
         f"triton={triton.__version__} headers={includes[1]} libs={libs}"
     )
+    sources = ["csrc/bindings.cpp", "lib/cast_sigmoid.cpp"]
+    if backend == "MLU":
+        macros.append(("FGV_MLU_ABI", str(MLU_ABI)))
+        sources.extend(sorted(str(p) for p in Path("lib/mlu").glob("*.cpp")))
     return CppExtension(
         "flaggems_vllm._cpp_ops",
-        sources=["csrc/bindings.cpp", "lib/cast_sigmoid.cpp"],
+        sources=sources,
         include_dirs=list(map(str, includes)),
         library_dirs=list(map(str, libraries)),
         libraries=["triton_jit", *libs],

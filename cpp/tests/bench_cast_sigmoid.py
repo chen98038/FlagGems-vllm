@@ -78,7 +78,7 @@ def benchmark(backend, rounds):
         samples = {"python": [], "cpp": []}
         for i in range(rounds):
             order = (("python", original), ("cpp", native))
-            for label, fn in (reversed(order) if i % 2 else order):
+            for label, fn in reversed(order) if i % 2 else order:
                 samples[label].append(
                     measure(fn, x, torch.float32, count, api.synchronize)
                 )

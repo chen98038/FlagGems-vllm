@@ -435,7 +435,7 @@ def fused_inv_rope_fp8_quant(
         o_fp8: [num_tokens, n_groups, heads_per_group * head_dim]
         o_scale: [num_tokens, n_groups, num_scale_blocks] or packed UE8M0 view
     """
-    logger.debug("GEMS FUSED INV ROPE FP8 QUANT")
+    logger.debug("GEMS FUSED_INV_ROPE_FP8_QUANT")
 
     fp8_dtype = SUPPORTED_FP8_DTYPE if dtype is None else dtype
     assert fp8_dtype == torch.float8_e4m3fn, "only torch.float8_e4m3fn is supported"
@@ -481,6 +481,38 @@ def fused_inv_rope_fp8_quant(
         (n_groups, num_tokens, scale_inner),
         (scale_inner * tma_aligned_t, 1, tma_aligned_t),
     )
+
+    if (
+        o.device.type == "mlu"
+        and o.device == positions.device == cos_sin_cache.device
+        and o.dtype in (torch.float16, torch.bfloat16)
+        and positions.dtype == torch.int64
+        and o.is_contiguous()
+        and positions.is_contiguous()
+        and cos_sin_cache.is_contiguous()
+        and not tma_aligned_scales
+        and (nope_dim, rope_dim, quant_group_size) == (448, 64, 128)
+        and 0 < o.numel() < 1 << 30
+        and num_heads <= 65535
+    ):
+        from flaggems_vllm._cpp_mlu_fp8 import _inv
+
+        tiles = triton.cdiv(tma_aligned_t, 16383)
+        with torch.mlu.device(o.device):
+            _inv[(triton.cdiv(tma_aligned_t, tiles), num_heads, tiles)](
+                o,
+                positions,
+                cos_sin_cache,
+                fp8_q.view(torch.uint8),
+                scale,
+                num_tokens,
+                eps,
+                num_heads,
+                heads_per_group,
+                num_warps=1,
+                num_stages=1,
+            )
+        return fp8_q.transpose(0, 1), scale.transpose(0, 1)
 
     total_heads = n_groups * heads_per_group
     heads_per_program, reorder_distance = _launch_config(num_tokens, total_heads)

@@ -21,6 +21,10 @@
 
 void bind_cast_sigmoid(pybind11::module_& m);
 
+#ifdef BACKEND_MLU
+void bind_mlu_ops(pybind11::module_& m);
+#endif
+
 namespace {
 std::uintptr_t current_stream(const at::Tensor& input) {
   flag_gems::backend::checkDeviceType(input, "input");
@@ -85,6 +89,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("cxx11_abi") = abi;
 #endif
   bind_cast_sigmoid(m);
+#ifdef BACKEND_MLU
+  bind_mlu_ops(m);
+#endif
   m.def("_jit_script_dir", [] { return triton_jit::get_script_dir().string(); });
   m.def("_current_stream", &current_stream, pybind11::arg("input"));
   m.def("_smoke_copy",

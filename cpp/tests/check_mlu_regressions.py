@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 FlagOS Contributors
+"""Independent checks for FP8 boundaries, public API metadata and frozen weights."""
+
+import importlib
+import inspect
+import os
+import pickle
+from multiprocessing.reduction import ForkingPickler
+
+import torch
+import torch_mlu  # noqa: F401
+
+import flaggems_vllm as g
+
+
+def count(name):
+    return g._cpp_ops._mlu_native_calls(name) if ENABLED else 0
+
+
+def check_api():
+    from flaggems_vllm._cpp_dispatch import _MLU_OPS
+
+    for name in sorted(_MLU_OPS):
+        entry = getattr(g, name)
+        original = getattr(importlib.import_module(entry.__module__), name)
+        assert inspect.signature(entry) == inspect.signature(original)
+        assert entry.__globals__ is original.__globals__
+        assert entry.__doc__ == original.__doc__
+        assert getattr(g.ops, name) is entry
+        if ENABLED:
+            assert entry.__wrapped__ is original
+            assert pickle.loads(pickle.dumps(entry)) is entry
+            assert pickle.loads(ForkingPickler.dumps(entry)) is entry
+            assert entry.__cpp_impl__ is getattr(g._cpp_ops, name)
+        else:
+            assert entry is original
+    assert g.ops.FLA.fused_recurrent_kda_fwd is g.fused_recurrent_kda_fwd
+    print("PASS_API", len(_MLU_OPS))
+    if ENABLED:
+        print("PASS_PICKLE", len(_MLU_OPS))
+
+
+def check_gumbel():
+    x = torch.arange(32, dtype=torch.float32, device="mlu")[None, :]
+    idx = torch.zeros(1, dtype=torch.int32, device="mlu")
+    temp = torch.zeros(1, device="mlu")
+    a = torch.arange(2, dtype=torch.long, device="mlu")
+    for seed, pos in (
+        (a[::2], a[:1]),
+        (a[:1], a[::2]),
+        (a[::2], a[::2]),
+        (a[1:], a[1:]),
+    ):
+        assert seed.is_contiguous() and pos.is_contiguous()
+        initial = count("gumbel_sample")
+        y = g.gumbel_sample(x, idx, temp, seed, pos, True, False)
+        assert y.cpu().tolist() == [31]
+        hit = seed.stride(0) == pos.stride(0) == 1 and ENABLED
+        assert count("gumbel_sample") == initial + int(hit)
+        print("PASS_SEED", seed.stride(), pos.stride(), hit)
+
+
+def check_parameters():
+    name = "gemma_rms_norm"
+    x = torch.ones((4, 512), dtype=torch.bfloat16, device="mlu")
+    w = torch.ones(512, dtype=x.dtype, device=x.device)
+
+    class OtherParameter(torch.nn.Parameter):
+        pass
+
+    for weight, fast in (
+        (w, True),
+        (torch.nn.Parameter(w, False), True),
+        (torch.nn.Parameter(w, True), False),
+        (OtherParameter(w, False), False),
+    ):
+        initial = count(name)
+        result = g.gemma_rms_norm(x, weight, 1e-6)
+        assert count(name) == initial + int(fast and ENABLED)
+        torch.testing.assert_close(result.cpu(), torch.full_like(x.cpu(), 2))
+        assert weight.cpu().eq(1).all()
+        print(
+            "PASS_WEIGHT",
+            type(weight).__name__,
+            weight.requires_grad,
+            count(name) - initial,
+        )
+    # A parameter as a destination must never be treated as a read-only weight.
+    dst = torch.nn.Parameter(torch.zeros_like(x), False)
+    initial = count("moe_sum")
+    g.moe_sum(x[:, None, :], dst)
+    assert count("moe_sum") == initial
+    torch.testing.assert_close(dst.cpu(), x.cpu())
+    print("PASS_MUTABLE_FALLBACK")
+
+
+def check_groups():
+    name = "per_token_group_quant_fp8"
+    for m in (511, 512, 513, 1025):
+        # Binary scales and exactly representable payloads also check the last
+        # partial grid-stride iteration, without a float8 rounding allowance.
+        n = m * 32
+        scales = torch.exp2((torch.arange(n) % 7).float() - 3)
+        raw = (torch.arange(128).float() % 13) - 6
+        raw[0] = 448
+        host = (scales[:, None] * raw).reshape(m, 4096).bfloat16()
+        x = host.to("mlu")
+        initial = count(name)
+        q, s = g.per_token_group_quant_fp8(
+            x, 128, dtype=torch.float8_e4m3fn, scale_ue8m0=m % 2 == 0
+        )
+        assert count(name) == initial + int(ENABLED)
+        assert q.dtype == torch.float8_e4m3fn and q.shape == host.shape
+        assert s.shape == (m, 32) and s.dtype == torch.float32
+        torch.testing.assert_close(s.cpu().flatten(), scales, rtol=0, atol=0)
+        expected = raw.to(q.dtype).view(torch.uint8).expand(n, 128)
+        assert torch.equal(q.view(torch.uint8).cpu().reshape(n, 128), expected)
+        print("PASS_GRID", m, n, count(name) - initial)
+    # On MLU590 the original default storage is FP32. Verify scale even for
+    # subnormal outputs, where an ordinary absolute tolerance hides zeros.
+    for ue8 in (False, True):
+        host = (
+            torch.tensor([0.5, 1.0, 8.0])[:, None]
+            * torch.linspace(-1.0, 1.0, 512)[None, :]
+        )
+        host = host.bfloat16()
+        peak = host.float().abs().amax(-1, keepdim=True)
+        scale = peak / torch.finfo(torch.float32).max
+        if ue8:
+            scale = scale.clamp_min(1e-10).log2().ceil().exp2()
+        expected = (host.float() / scale).clamp(
+            -torch.finfo(torch.float32).max, torch.finfo(torch.float32).max
+        )
+        initial = count(name)
+        q, s = g.per_token_group_quant_fp8(host.to("mlu"), 512, scale_ue8m0=ue8)
+        assert count(name) == initial + int(ENABLED)
+        assert q.dtype == torch.float32
+        torch.testing.assert_close(s.cpu(), scale, rtol=2e-6, atol=1.5e-45)
+        torch.testing.assert_close(q.cpu(), expected, rtol=3e-6, atol=0)
+        print("PASS_DEFAULT", ue8, q.dtype, s.cpu().flatten().tolist())
+
+
+def check_small_scales():
+    name = "per_token_group_quant_fp8"
+    limit = torch.finfo(torch.float32).max
+    for dtype in (torch.float32, torch.bfloat16):
+        peaks = torch.tensor([3e-7, 1e-8, 1e-6, 0.5], dtype=dtype)
+        host = peaks[:, None] * torch.tensor([[1.0, -0.5, -1.0, 0.5] * 32], dtype=dtype)
+        for ue8 in (False, True):
+            scale = host.abs().amax(-1, keepdim=True).float() * (1.0 / limit)
+            if ue8:
+                scale = scale.clamp_min(1e-10).log2().ceil().exp2()
+            expected = (host.float() / scale).clamp(-limit, limit)
+            before = count(name)
+            q, s = g.per_token_group_quant_fp8(host.to("mlu"), 128, scale_ue8m0=ue8)
+            assert count(name) == before + int(ENABLED)
+            torch.testing.assert_close(s.cpu(), scale, rtol=0, atol=0)
+            torch.testing.assert_close(q.cpu(), expected, rtol=3e-6, atol=0)
+            torch.testing.assert_close(
+                q.cpu()[0] * s.cpu()[0], host.float()[0], rtol=3e-6, atol=0
+            )
+            print("PASS_SMALL", dtype, ue8, s.cpu()[0].item(), q.cpu()[0, 0].item())
+    z = torch.zeros((1, 128), dtype=torch.float32, device="mlu")
+    q, s = g.per_token_group_quant_fp8(z, 128)
+    assert not q.cpu().any() and not s.cpu().any()
+
+
+def check_large_fp8():
+    # Alternate powers of two so missing, duplicated and misaddressed rows
+    # differ even when their FP8 payloads would otherwise be identical.
+    for m in (16380, 16381, 32769):
+        scales = torch.exp2((torch.arange(m) % 7).float() - 4)
+        x = (scales * 448).bfloat16()[:, None, None].expand(-1, 1, 512).contiguous()
+        pos = torch.zeros(m, device="mlu", dtype=torch.long)
+        table = torch.zeros((1, 64), dtype=torch.float32)
+        table[:, :32] = 1.0
+        name = "fused_inv_rope_fp8_quant"
+        before = count(name)
+        q, s = g.fused_inv_rope_fp8_quant(
+            x.to("mlu"), pos, table.to("mlu"), 1, 1, dtype=torch.float8_e4m3fn
+        )
+        assert count(name) == before + int(ENABLED)
+        assert q.shape == (m, 1, 512) and q.dtype == torch.float8_e4m3fn
+        assert (q.view(torch.uint8).cpu() == 126).all()
+        assert s.stride(2) == (m + 3) // 4 * 4
+        torch.testing.assert_close(
+            s.cpu(), scales[:, None, None].expand(-1, 1, 4), rtol=0, atol=0
+        )
+        print("PASS_INV", m, count(name) - before)
+
+    for m in (16383, 16384, 32769):
+        scales = torch.exp2((torch.arange(m) % 7).float() - 4)
+        keys = (scales * 256).bfloat16()[:, None].expand(-1, 128).contiguous()
+        blocks = (m + 15) // 16
+        slots = torch.arange(m - 1, -1, -1, dtype=torch.long)
+        slots[0] = -1
+        cache = torch.zeros((blocks, 16, 132), device="mlu", dtype=torch.uint8)
+        name = "indexer_k_quant_and_cache"
+        before = count(name)
+        g.indexer_k_quant_and_cache(
+            keys.to("mlu"), cache, slots.to("mlu"), 128, "ue8m0"
+        )
+        assert count(name) == before + int(ENABLED)
+        flat = cache.cpu().view(blocks, 2112)
+        payload = flat[:, :2048].reshape(-1, 128)
+        assert (payload[: m - 1] == 120).all() and not payload[m - 1 :].any()
+        s = flat[:, 2048:].view(torch.float32).reshape(-1)
+        torch.testing.assert_close(s[: m - 1], scales.flip(0)[:-1], rtol=0, atol=0)
+        assert not s[m - 1 :].any()
+        print("PASS_CACHE", m, count(name) - before)
+
+
+def check_routing():
+    # Every row has a known winner and stable ties. Vary the winning group.
+    m = 16384
+    first = torch.arange(m) % 8 * 32
+    x = torch.zeros((m, 256), dtype=torch.bfloat16)
+    x[torch.arange(m)[:, None], first[:, None] + torch.arange(8)] = 1
+    name = "grouped_topk"
+    before = count(name)
+    w, ids = g.grouped_topk(
+        x.to("mlu"), 8, 4, 8, True, 1.0, torch.zeros(256, device="mlu"), 0
+    )
+    assert count(name) == before + int(ENABLED)
+    torch.testing.assert_close(
+        ids.cpu(), (first[:, None] + torch.arange(8)).int(), rtol=0, atol=0
+    )
+    assert (w.cpu() == 0.125).all()
+    print("PASS_ROUTE_LARGE", m, count(name) - before)
+    for experts, k, groups, keep in [(129, 8, 1, 1), (1024, 16, 8, 4)]:
+        x = torch.ones((5, experts + 11), device="mlu", dtype=torch.bfloat16)[
+            :, :experts
+        ]
+        bias = torch.zeros(experts, device="mlu", dtype=x.dtype)
+        before = count(name)
+        w, ids = g.grouped_topk(x, groups, keep, k, True, 1.0, bias, 1)
+        assert count(name) == before + int(ENABLED)
+        torch.testing.assert_close(
+            ids.cpu(), torch.arange(k).int().expand(5, -1), rtol=0, atol=0
+        )
+        torch.testing.assert_close(w.cpu(), torch.full((5, k), 1.0 / k))
+        print("PASS_ROUTE_GAP", experts, count(name) - before)
+
+
+if __name__ == "__main__":
+    ENABLED = os.environ.get("FLAGGEMS_VLLM_USE_CPP") == "1"
+    assert g.vendor_name == "cambricon" and torch.mlu.device_count() == 1
+    print("DEVICE", torch.mlu.get_device_properties(0), g.__file__, ENABLED)
+    with torch.no_grad():
+        check_api()
+        check_groups()
+        check_small_scales()
+        check_large_fp8()
+        check_routing()
+        check_gumbel()
+        check_parameters()
+    torch.mlu.synchronize()
+    print("REGRESSIONS_PASS", ENABLED)

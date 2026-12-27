@@ -1,0 +1,219 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 FlagOS Contributors
+"""Triton entry points for the MLU decode paths with scalar compile-time parameters."""
+
+import triton
+import triton.language as tl
+
+from flaggems_vllm._cpp_mlu import _jit
+from flaggems_vllm.ops.FLA.fused_recurrent_kda_fwd import (
+    _fused_recurrent_kda_fwd_kernel,
+)
+from flaggems_vllm.ops.gumbel_sample import (
+    _gumbel_from_uniform,
+    _masked_argmax,
+    _sample_scores,
+)
+from flaggems_vllm.ops.rejection_sampler import (
+    _global_argmax,
+    _global_lse,
+    _rejection_kernel,
+    _uniform,
+)
+
+_kda = _jit(_fused_recurrent_kda_fwd_kernel)
+_reject = _jit(_rejection_kernel)
+
+
+@triton.jit(do_not_specialize=["scale", "n"])
+def _decode_kda(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    out,
+    state,
+    cu,
+    ids,
+    scale,
+    n,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+):
+    # Dense decode, one state per sequence. No speculative columns or fused gate.
+    _kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        None,
+        None,
+        out,
+        state,
+        cu,
+        ids,
+        None,
+        scale,
+        0.0,
+        n,
+        n,
+        n + 1,
+        1,
+        H,
+        (
+            H,
+            K,
+            V,
+            K,
+            16,
+            H * K,
+            H * K,
+            H * V,
+            H * K,
+            H * V,
+            H * V * K,
+            1,
+            0,
+            0,
+            False,
+            False,
+            True,
+            False,
+            False,
+            False,
+            False,
+            True,
+        ),
+    )
+
+
+@triton.jit(do_not_specialize=["n"])
+def _verify_chain(
+    out,
+    counts,
+    x,
+    idx,
+    maximum,
+    total,
+    draft,
+    cu,
+    mapping,
+    expanded,
+    local,
+    temp,
+    seed,
+    pos,
+    vocab,
+    blocks,
+    n,
+    steps,
+    PAD: tl.constexpr,
+):
+    _reject(
+        out,
+        steps + 1,
+        counts,
+        x,
+        vocab,
+        idx,
+        blocks,
+        maximum,
+        blocks,
+        total,
+        blocks,
+        None,
+        blocks,
+        None,
+        blocks,
+        None,
+        0,
+        0,
+        None,
+        draft,
+        cu,
+        mapping,
+        expanded,
+        local,
+        temp,
+        seed,
+        pos,
+        vocab,
+        blocks,
+        n,
+        steps,
+        0,
+        False,
+        False,
+        PAD,
+        1024,
+        _global_lse,
+        _global_argmax,
+        _uniform,
+        1024,
+    )
+
+
+# The 590 toolchain can miscompile 32-bit unsigned shifts on vector offsets.
+# Read both halves of each seed and truncate widened products explicitly.
+@triton.jit
+def _cam_mix(h, x):
+    k = (x.to(tl.int64) * -862048943) & 4294967295
+    k = ((k << 15) | (k >> 17)) & 4294967295
+    k = (k * 461845907) & 4294967295
+    t = (h ^ k) & 4294967295
+    t = ((t << 13) | (t >> 19)) & 4294967295
+    return (t * 5 + 3864292196) & 4294967295
+
+
+@triton.jit
+def _split_uniform(lo, hi, pos, idx):
+    h = _cam_mix(lo ^ lo, lo)
+    h = _cam_mix(h, hi)
+    h = _cam_mix(h, pos)
+    h = _cam_mix(h, idx)
+    h = h ^ 16
+    h = ((h ^ (h >> 16)) * -2048144789) & 4294967295
+    h = ((h ^ (h >> 13)) * -1028477387) & 4294967295
+    v = (h ^ (h >> 16)) & 4294967295
+    hi16 = (v >> 16).to(tl.int32).to(tl.float32)
+    lo16 = (v & 65535).to(tl.int32).to(tl.float32)
+    return hi16 * 1.52587890625e-05 + (lo16 + 0.5) * 2.3283064365386963e-10
+
+
+@triton.jit
+def _sample(
+    logits,
+    mapping,
+    temperature,
+    seeds,
+    positions,
+    ids,
+    maxes,
+    out,
+    VOCAB: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    APPLY: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    block = tl.program_id(1)
+    idx = block * 1024 + tl.arange(0, 1024)
+    mask = idx < VOCAB
+    x = tl.load(logits + row * VOCAB + idx, mask, float("-inf"))
+    req = tl.load(mapping + row).to(tl.int64)
+    temp = tl.load(temperature + req, req >= 0, 0.0).to(tl.float32)
+    noise = tl.full((1024,), 0.0, tl.float32)
+    if temp != 0.0:
+        lo = tl.load(seeds + 2 * req)
+        hi = tl.load(seeds + 2 * req + 1)
+        p = tl.load(positions + 2 * row)
+        noise = _gumbel_from_uniform(_split_uniform(lo, hi, p, idx), False)
+    scores = _sample_scores(x, noise, temp, APPLY, False)
+    mx, winner = _masked_argmax(scores, idx, mask)
+    if BLOCKS == 1:
+        tl.store(out + row, winner.to(tl.int64))
+    else:
+        tl.store(ids + row * BLOCKS + block, winner.to(tl.int64))
+        tl.store(maxes + row * BLOCKS + block, mx)

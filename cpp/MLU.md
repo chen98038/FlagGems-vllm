@@ -36,10 +36,10 @@ The counter is per thread and increments once per successful native operator
 call, even for multi-kernel operations. The switch defaults to off. Restart
 workers after changing it. For a previous installation of the same version,
 reinstall both matching wheels before starting workers. The MLU native
-wheel has the local version suffix `mluabi3`. Its manifest, its compiled
+wheel has the local version suffix `mluabi4`. Its manifest, its compiled
 protocol version, and the complete set of operator names are checked on
 load. A mismatched wheel triggers a warning and keeps Python dispatch.
-ABI 3 changes the routing and cache kernel arguments. The adapter keeps
+ABI 4 adds a row offset to the private Gumbel sampling entry point. The adapter keeps
 the Python launcher's module and signature. A separate qualified name in
 that module lets pickle and multiprocessing resolve the native adapter
 without replacing the launcher. Workers receiving these functions must
@@ -99,7 +99,7 @@ back to the host.
 | fused_qk_norm_rope, fused_qk_rmsnorm_rope_gate | Head dimensions 64/128/256, rotary widths 32/64/128, 1-D positions, no MRoPE |
 | fused_kimi_k3_mla_key_concat_kv_cache_insert, fused_kimi_k3_mla_decode_q_concat_kv_cache_insert | Copy-only dense Kimi cache, page record width 576, INT64 slots |
 | fused_kimi_k3_mla_key_concat_ds_mla_insert, fused_kimi_k3_mla_decode_q_concat_ds_mla_insert | Copy-only byte cache, record width 656. Prefill uses groups of four heads |
-| grouped_topk | Up to 1024 experts, 8 groups, 4 selected groups and top 16. Multiple groups require power-of-two group width. Scores can have gaps between rows with unit column stride |
+| grouped_topk | Up to 1024 experts, 8 groups, 4 selected groups and top 16. Multiple groups require power-of-two group width. Scores can have gaps between rows with unit column stride. Contiguous bias with one element per expert may be a frozen parameter or a reshaped tensor. The scaling factor accepts a float or a 32-bit integer |
 | moe_align_block_size | Unmapped INT32 routes, power-of-two expert counts 16 through 256, up to 8192 routes |
 | fused_kda_gate_chunk_cumsum | Dense non-packed input, explicit bias, ordinary gate, chunk size 64, FP32 output |
 | silu_and_mul_quant | Two-dimensional FP16/BF16, one FP32 scale, default E4M3FN storage |
@@ -108,7 +108,7 @@ back to the host.
 | fused_inv_rope_fp8_quant | Explicit torch.float8_e4m3fn, 512-wide heads, 64 rotary dimensions and unpacked scales |
 | fused_recurrent_kda_fwd | One token per sequence, dense state, 1-D state indices, K=V=64 or 128, default normalized Q/K |
 | rejection_sample | Ordinary speculative chain, no draft logits cache, FP32 sampling, up to 16 steps |
-| gumbel_sample | Contiguous non-drafting logits without bias or cache, FP32 sampling |
+| gumbel_sample | Contiguous non-drafting logits without bias or cache, FP32 sampling. Long batches use row offsets and wide vocabularies reduce contiguous token ranges in at most 256 partial results per row |
 | fused_mla_kv_concat | 64-wide RoPE, 512-wide latent, auto cache storage |
 | mhc_pre, mhc_pre_broadcast | BF16, four streams, 1 to 512 tokens and widths divisible by 128 |
 

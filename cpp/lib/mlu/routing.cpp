@@ -102,7 +102,7 @@ Obj silu(Call& c) {
   return py::cast(out);
 }
 Obj grouped(Call& c) {
-  const auto x = c.first, bias = c.tensor(6, 1);
+  const auto x = c.first, bias = c.weight(6, -1);
   require(x.dim() == 2);
   int e = x.size(1), groups = c.number(1, 1, 8), keep = c.number(2, 1, 4);
   int m = x.size(0), k = c.number(3, 1, 16), width = e / groups;
@@ -117,8 +117,13 @@ Obj grouped(Call& c) {
   static const auto src =
       py::module_::import("flaggems_vllm._cpp_mlu").attr("__file__").cast<std::string>();
   c.kernel_source = src;
-  c.run("_route", divup(m, y), y, 1, x, bias, w, idx, c.scalar(5), m, pitch, e, pow2(e), groups,
-        keep, k, c.boolean(4), scoring == 1, fast);
+  // The kernel indexes the contiguous bias by flat expert ID.
+  const float scale = c.args[5] && PyLong_CheckExact(c.args[5].ptr())
+                          ? static_cast<float>(c.number(5, std::numeric_limits<int>::min(),
+                                                        std::numeric_limits<int>::max()))
+                          : c.scalar(5);
+  c.run("_route", divup(m, y), y, 1, x, bias, w, idx, scale, m, pitch, e, pow2(e), groups, keep,
+        k, c.boolean(4), scoring == 1, fast);
   return py::make_tuple(w, idx);
 }
 Obj align(Call& c) {

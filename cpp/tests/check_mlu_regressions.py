@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Independent checks for FP8 boundaries, public API metadata and frozen weights."""
+"""Independent checks for MLU dispatch, numerical boundaries and input validation."""
 
 import importlib
 import inspect
@@ -244,6 +244,144 @@ def check_routing():
         print("PASS_ROUTE_GAP", experts, count(name) - before)
 
 
+def check_routing_bias():
+    from tests.test_grouped_topk import _torch_padding_routing_reference
+
+    for rows in (7, 16384):
+        torch.manual_seed(42)
+        scores = torch.randn((rows, 256), device="mlu", dtype=torch.bfloat16)
+        bias = torch.randn(256, device="mlu")
+        frozen = torch.nn.Parameter(bias, requires_grad=False)
+        for scoring in (0, 1):
+            weights, ids = _torch_padding_routing_reference(
+                scores.cpu(), 8, 4, 8, True, 1.0, bias.cpu(), scoring
+            )
+            for b, scale in (
+                (bias, 1.0),
+                (frozen, 1.0),
+                (bias[None, :], 1.0),
+                (bias, 1),
+                (bias[:, None], 2),
+            ):
+                before = count("grouped_topk")
+                w, i = g.grouped_topk(scores, 8, 4, 8, True, scale, b, scoring)
+                assert count("grouped_topk") == before + 1
+                torch.testing.assert_close(i.cpu(), ids, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    w.cpu(), weights * scale, rtol=2e-4, atol=2e-5
+                )
+            print("PASS_ROUTING_BIAS", rows, scoring)
+
+
+def check_gumbel_grid():
+    from tests.test_gumbel_sample import (
+        _cpu_winners,
+        _deterministic_inputs,
+        _fp32_gumbel,
+        cpu_uniform32,
+    )
+
+    def sample(expected, *args):
+        before = count("gumbel_sample")
+        got = g.gumbel_sample(*args, True, False)
+        assert count("gumbel_sample") == before + 1
+        torch.testing.assert_close(got.cpu(), expected, rtol=0, atol=0)
+        print("PASS_GUMBEL_GRID", tuple(args[0].shape))
+
+    x, idx, temp, seeds, pos = _deterministic_inputs(7)
+    winners, margins = _cpu_winners(x, idx, temp, seeds, pos)
+    assert margins.min() > 0.01
+    expected = torch.from_numpy(winners)
+    for rows, vocab in (
+        (37, 131072),
+        (37, 131073),
+        (37, 151936),
+        (37, 262145),
+        (16383, 7),
+        (16384, 7),
+        (16384, 1025),
+        (32769, 7),
+    ):
+        repeats = (rows + len(x) - 1) // len(x)
+        pad = -1000.0 if vocab == 151936 else -float("inf")
+        logits = torch.full((rows, vocab), pad, device="mlu")
+        logits[:, :7] = x.repeat(repeats, 1)[:rows]
+        sample(
+            expected.repeat(repeats)[:rows],
+            logits,
+            idx.repeat(repeats)[:rows],
+            temp,
+            seeds,
+            pos.repeat(repeats)[:rows],
+        )
+
+    # The last two tiles share a partial reduction. Exercise a tail winner,
+    # ties inside and across partials, and noise keyed by global token ID.
+    last = 262144
+    tokens = [0, 1024, 131072, last - 1024, last]
+    logits = torch.full((11, last + 1), -float("inf"))
+    logits[0, last] = 3
+    logits[1, [last - 1, last]] = 3
+    logits[2, [1024, last]] = 3
+    logits[3:, tokens] = 0
+    expected = [last, last - 1, 1024]
+    for p in range(3, len(logits)):
+        expected.append(
+            max(tokens, key=lambda i: _fp32_gumbel(cpu_uniform32(11, p, i)))
+        )
+    sample(
+        torch.tensor(expected),
+        logits.to("mlu"),
+        torch.tensor([0] * 3 + [1] * 8, dtype=torch.int32, device="mlu"),
+        torch.tensor([0.0, 1.0], device="mlu"),
+        torch.tensor([7, 11], device="mlu"),
+        torch.arange(len(logits), device="mlu"),
+    )
+
+
+def check_singleton_strides():
+    from tests.test_rejection_sampler import _fixture
+
+    def invalid(name, *args):
+        entry = getattr(g, name)
+        before = count(name)
+        errors = []
+        for fn in (entry.__wrapped__, entry):
+            try:
+                fn(*args)
+            except (ValueError, AssertionError, NotImplementedError) as exc:
+                errors.append((type(exc), str(exc)))
+            else:
+                raise AssertionError(f"{name} accepted a non-unit singleton stride")
+        assert errors[0] == errors[1], (name, errors)
+        assert count(name) == before
+        print("PASS_SINGLETON_STRIDE", name)
+
+    x = torch.ones((2, 1), device="mlu")
+    odd = x.as_strided((2, 1), (1, 2))
+    assert odd.is_contiguous() and odd.stride(1) == 2
+    invalid("hc_combine", odd, x, None, 1)
+    invalid("hc_combine", x, odd, None, 1)
+    invalid("hc_combine", x, x, odd, 1)
+    invalid("fused_q_kv_rmsnorm", odd, x, x[0], x[0], 1e-5)
+    invalid("fused_q_kv_rmsnorm", x, odd, x[0], x[0], 1e-5)
+    lengths = torch.ones(2, device="mlu", dtype=torch.int32)
+    pools = torch.zeros((2, 1), device="mlu", dtype=torch.int32)
+    invalid(
+        "expand_pools_and_append_tail", pools.as_strided((2, 1), (1, 2)), lengths, 4
+    )
+    invalid("expand_pools_and_append_tail", pools[:1], lengths[::2], 4)
+    pos = torch.zeros(2, dtype=torch.long, device="mlu")
+    invalid("gumbel_sample", odd, pos.int(), x[0], pos[:1], pos, True, False)
+    data, _ = _fixture(device=torch.device("mlu"), accepted=(0,), vocab=17)
+    args = list(data.values())
+    invalid("rejection_sample", odd[:1], *args[1:])
+    for i in (2, 4, 5, 6, 7, 8, 9):
+        view = args[i].repeat(2)[::2]
+        assert view.is_contiguous() and view.stride(0) == 2
+        invalid("rejection_sample", *args[:i], view, *args[i + 1 :])
+
+
 if __name__ == "__main__":
     ENABLED = os.environ.get("FLAGGEMS_VLLM_USE_CPP") == "1"
     assert g.vendor_name == "cambricon" and torch.mlu.device_count() == 1
@@ -255,6 +393,9 @@ if __name__ == "__main__":
             check_small_scales()
             check_large_fp8()
             check_routing()
+            check_routing_bias()
+            check_gumbel_grid()
+            check_singleton_strides()
         else:
             # The stock Python launchers retain their device support limits.
             # Importing the package must not load any of the private kernels.

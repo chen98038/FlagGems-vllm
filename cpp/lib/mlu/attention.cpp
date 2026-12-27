@@ -28,6 +28,7 @@ Obj combine(Call& c) {
   require(floats(x) && floats(b) && b.size(0) == m && d <= 16384 && x.size(1) == d * h);
   bool gated = !c.none(2);
   auto i = gated ? c.tensor(2, 2) : x;
+  require(x.stride(1) == 1 && b.stride(1) == 1 && i.stride(1) == 1);
   require(!gated || (floats(i) && shape(i, {m, h})));
   auto y = at::empty_like(x);
   adapter(c);

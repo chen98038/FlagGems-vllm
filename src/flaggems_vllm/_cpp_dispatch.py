@@ -27,7 +27,7 @@ import torch
 
 # The native package shares a Python version across revisions. Reject stale
 # wheels before dlopen, and verify the compiled revision and exports afterward.
-_MLU_ABI = 3
+_MLU_ABI = 4
 _MLU_OPS = frozenset(
     {
         "combine_topk_swa_indices",

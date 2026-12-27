@@ -93,6 +93,7 @@ Obj pool(Call& c) {
   const int m = x.size(0), g = x.size(1), p = c.number(2, 1, 16);
   require(x.scalar_type() == at::kInt && l.scalar_type() == at::kInt && l.numel() == m &&
           g <= 65536 && m <= 16383 && x.numel() < (1 << 25));
+  require(x.stride(1) == 1 && l.stride(0) == 1);
   const int width = g * p + p - 1;
   auto out = at::empty({m, width}, x.options());
   c.run("_expand_pools_and_append_tail_kernel", m, divup(width, 512), 1, x, l, out, g * p,
@@ -104,6 +105,7 @@ Obj qkv(Call& c) {
   const int m = q.size(0), h = q.size(1), d = k.size(1);
   require(floats(q) && k.scalar_type() == q.scalar_type() && floats(w) && floats(v) &&
           h <= 8192 && d <= 8192 && m == k.size(0) && w.numel() == h && v.numel() == d);
+  require(q.stride(1) == 1 && k.stride(1) == 1);
   // Avoid the MLU class promotion for a short grid that is a multiple of four.
   require(m <= 16383);
   auto a = at::empty_like(q), b = at::empty_like(k);

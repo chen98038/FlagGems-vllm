@@ -184,6 +184,31 @@ def _split_uniform(lo, hi, pos, idx):
 
 
 @triton.jit
+def _sample_tile(
+    logits,
+    seeds,
+    positions,
+    row,
+    req,
+    temp,
+    tile,
+    VOCAB: tl.constexpr,
+    APPLY: tl.constexpr,
+):
+    idx = tile * 1024 + tl.arange(0, 1024)
+    mask = idx < VOCAB
+    x = tl.load(logits + row * VOCAB + idx, mask, float("-inf"))
+    noise = tl.full((1024,), 0.0, tl.float32)
+    if temp != 0.0:
+        lo = tl.load(seeds + 2 * req)
+        hi = tl.load(seeds + 2 * req + 1)
+        p = tl.load(positions + 2 * row)
+        noise = _gumbel_from_uniform(_split_uniform(lo, hi, p, idx), False)
+    scores = _sample_scores(x, noise, temp, APPLY, False)
+    return _masked_argmax(scores, idx, mask)
+
+
+@triton.jit(do_not_specialize=["row_start"])
 def _sample(
     logits,
     mapping,
@@ -193,25 +218,32 @@ def _sample(
     ids,
     maxes,
     out,
+    row_start,
     VOCAB: tl.constexpr,
     BLOCKS: tl.constexpr,
     APPLY: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(0).to(tl.int64) + row_start
     block = tl.program_id(1)
-    idx = block * 1024 + tl.arange(0, 1024)
-    mask = idx < VOCAB
-    x = tl.load(logits + row * VOCAB + idx, mask, float("-inf"))
     req = tl.load(mapping + row).to(tl.int64)
     temp = tl.load(temperature + req, req >= 0, 0.0).to(tl.float32)
-    noise = tl.full((1024,), 0.0, tl.float32)
-    if temp != 0.0:
-        lo = tl.load(seeds + 2 * req)
-        hi = tl.load(seeds + 2 * req + 1)
-        p = tl.load(positions + 2 * row)
-        noise = _gumbel_from_uniform(_split_uniform(lo, hi, p, idx), False)
-    scores = _sample_scores(x, noise, temp, APPLY, False)
-    mx, winner = _masked_argmax(scores, idx, mask)
+    # Keep logical token indices for the RNG. Contiguous tile ranges and
+    # strict updates preserve the lowest token ID on ties across both passes.
+    tiles: tl.constexpr = (VOCAB + 1023) // 1024
+    first = block
+    if tiles > BLOCKS:
+        first = block * tiles // BLOCKS
+    mx, winner = _sample_tile(
+        logits, seeds, positions, row, req, temp, first, VOCAB, APPLY
+    )
+    if tiles > BLOCKS:
+        end = (block + 1) * tiles // BLOCKS
+        for tile in range(first + 1, end):
+            value, token = _sample_tile(
+                logits, seeds, positions, row, req, temp, tile, VOCAB, APPLY
+            )
+            winner = tl.where(value > mx, token, winner)
+            mx = tl.maximum(mx, value)
     if BLOCKS == 1:
         tl.store(out + row, winner.to(tl.int64))
     else:

@@ -30,6 +30,9 @@ namespace py = pybind11;
 using T = at::Tensor;
 using Obj = py::object;
 
+// Allow for up to four warps per program within the MLU X limit.
+inline constexpr int kMaxGridX = 65535 / 4;
+
 struct Unsupported {};
 inline void require(bool condition) {
   if (!condition) throw Unsupported{};
@@ -98,8 +101,7 @@ struct Call {
   }
   template <typename... Args>
   void run(const char* name, int x, int y, int z, Args... params) {
-    // MLU multiplies grid X by num_warps. Reserve the four-warp limit.
-    require(x > 0 && x <= 16383 && y > 0 && y <= 65535 && z > 0 && z <= 65535);
+    require(x > 0 && x <= kMaxGridX && y > 0 && y <= 65535 && z > 0 && z <= 65535);
     auto stream =
         flag_gems::backend::getRawStream(flag_gems::backend::getCurrentStream(first.device()));
     const auto& kernel = triton_jit::TritonJITFunction::get_instance(

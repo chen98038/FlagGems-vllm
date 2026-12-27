@@ -60,6 +60,9 @@ Obj reject(Call& c) {
   require(floats(x) && floats(t) && n <= 16383 && r >= 1 && r <= n && v <= 131072 &&
           mapping.numel() >= r && t.numel() >= r && seed.numel() >= t.numel() &&
           index_type(cu) && index_type(seed) && index_type(mapping));
+  // Contiguity alone does not constrain strides on singleton dimensions.
+  require(x.stride(1) == 1);
+  for (const auto& a : {draft, cu, pos, mapping, exp, loc, t, seed}) require(a.stride(0) == 1);
   for (const auto& a : {draft, pos, exp, loc}) require(index_type(a) && a.numel() >= n);
   auto ids = at::empty({n, blocks}, x.options().dtype(at::kLong));
   auto mx = at::empty({n, blocks}, x.options().dtype(at::kFloat)), sum = at::empty_like(mx);
@@ -77,23 +80,32 @@ Obj reject(Call& c) {
 Obj sample(Call& c) {
   auto x = c.tensor(0, 2), idx = c.tensor(1, 1), t = c.tensor(2, 1), seed = c.tensor(3, 1),
        pos = c.tensor(4, 1);
-  int n = x.size(0), v = x.size(1), b = divup(v, 1024);
+  int n = x.size(0), v = x.size(1);
+  // Bound the partial buffers and final reduction even for very wide vocabularies.
+  int b = std::min(divup(v, 1024), 256);
   require(floats(x) && index_type(idx) && t.scalar_type() == at::kFloat &&
           seed.scalar_type() == at::kLong && pos.scalar_type() == at::kLong &&
-          idx.numel() == n && pos.numel() == n && t.numel() == seed.numel() && v <= 131072 &&
-          !c.boolean(6) && c.none(7) && c.none(8) && !c.boolean(9) && c.none(10) &&
-          c.none(11) && c.none(12));
+          idx.numel() == n && pos.numel() == n && t.numel() == seed.numel() &&
+          x.stride(1) == 1 && !c.boolean(6) && c.none(7) && c.none(8) && !c.boolean(9) &&
+          c.none(10) && c.none(11) && c.none(12));
   // A length-one vector can be contiguous with stride != 1. Reinterpreting
   // int64 as pairs of int32 still requires a unit last stride.
   require(seed.stride(0) == 1 && pos.stride(0) == 1);
   auto out = at::empty_like(pos), ids = at::empty({n, b}, pos.options()),
        mx = at::empty({n, b}, t.options());
   shim(c);
-  c.run("_sample", n, b, 1, x, idx, t, seed.view(at::kInt), pos.view(at::kInt), ids, mx, out, v,
-        b, c.boolean(5));
+  auto seeds = seed.view(at::kInt), positions = pos.view(at::kInt);
+  bool apply = c.boolean(5);
+  for (int start = 0; start < n; start += kMaxGridX) {
+    c.run("_sample", std::min(n - start, kMaxGridX), b, 1, x, idx, t, seeds, positions, ids, mx,
+          out, start, v, b, apply);
+  }
   if (b > 1) {
     c.kernel_source.clear();
-    c.run("_gumbel_combine_kernel", n, 1, 1, ids, b, mx, b, out, b, pow2(b), 0, false);
+    for (int start = 0; start < n; start += kMaxGridX) {
+      c.run("_gumbel_combine_kernel", std::min(n - start, kMaxGridX), 1, 1, ids, b, mx, b, out,
+            b, pow2(b), start, true);
+    }
   }
   return py::cast(out);
 }

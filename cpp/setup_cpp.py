@@ -21,7 +21,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 # Increment together with _cpp_dispatch._MLU_ABI on incompatible changes.
-MLU_ABI = 3
+MLU_ABI = 4
 
 
 def native_version(python_version):

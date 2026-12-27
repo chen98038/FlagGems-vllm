@@ -1,9 +1,9 @@
 # Optional FlagGems-vllm C++ extension
 
 The Python package works on its own. This separate Linux wheel adds
-`flaggems_vllm._cpp_ops` for one backend. Its diagnostics exercise a small
-Triton copy kernel. Existing operator dispatch and `USE_C_EXTENSION` stay
-unchanged.
+`flaggems_vllm._cpp_ops` for one backend. It provides an opt-in Pybind11 binding for
+`flaggems_vllm.cast_sigmoid` and a small copy kernel for diagnostics. The legacy
+`USE_C_EXTENSION` switch remains independent.
 
 ## Build
 
@@ -60,6 +60,45 @@ The wheel records the Torch distribution version, C++11 ABI, backend and
 package identities in `flaggems_vllm/_cpp_build.json`. Rebuild after changing
 any of these. Use the Python wheel from the same source revision.
 
+## Use cast_sigmoid
+
+Set the switch before importing the package in each worker. The default is off.
+Restart the process with the switch unset or set to 0 to restore Python dispatch.
+
+```bash
+export FLAGGEMS_VLLM_USE_CPP=1
+python - <<'PY'
+import torch
+import flaggems_vllm as gems
+from flaggems_vllm import _cpp_ops
+
+assert gems.cast_sigmoid is _cpp_ops.cast_sigmoid
+x = torch.randn((128, 256), device=gems.device, dtype=torch.bfloat16)
+y = gems.cast_sigmoid(x, out_dtype=torch.float32)
+PY
+```
+
+Only the top-level package API is rebound. Direct imports from the ops
+submodule keep the Python implementation. A vendor override takes precedence.
+If loading fails or the installed wheel does not match the build manifest, a
+warning identifies the problem and the original function stays in place.
+
+The binding targets eager inference with strided FP16, BF16 or FP32 inputs
+of rank 0 through 8. Computation uses FP32. The default output matches the
+input dtype. Tensor subclasses, gradients, detected tracing or capture, and
+unsupported arguments go to the original Python implementation before launch.
+An error during a native launch propagates without a second attempt.
+
+The native path reuses the installed Triton math with static launch parameters.
+It still JIT-compiles on a cache miss. It does not benchmark candidate configs.
+The Python path retains its existing LibTuner behavior.
+
+| Backend | Elements per tile | Warps | Stages | Grid policy |
+| --- | ---: | ---: | ---: | --- |
+| CUDA, IX, MUSA | 1024 | 4 | 2 | One program per tile |
+| MLU | 8192 | 1 | 1 | Split launches at 65535 programs |
+| NPU | 8192 | 4 | 1 | At most one program per vector core, looping over tiles |
+
 ## Verify
 
 The smoke test starts two fresh processes outside the source directory.
@@ -81,3 +120,20 @@ Keep vendor runtime and Torch plugin library paths available.
 
 To run configuration and validation tests without a device, use
 `python -m unittest discover -s tests -v` from this directory.
+
+For the operator tests use a regular wheel install. The enabled check blocks
+the Python launcher on supported inputs to catch silent fallback. The optional
+`missing` mode requires an environment with only the base Python package and
+its dependencies installed.
+
+```bash
+python cpp/tests/check_cast_sigmoid.py "$FLAGGEMS_VLLM_CPP_BACKEND" off
+python cpp/tests/check_cast_sigmoid.py "$FLAGGEMS_VLLM_CPP_BACKEND" on
+FLAGGEMS_VLLM_USE_CPP=1 python -m pytest -o pythonpath= tests/test_cast_sigmoid.py --ref cpu
+python cpp/tests/bench_cast_sigmoid.py "$FLAGGEMS_VLLM_CPP_BACKEND"
+```
+
+The benchmark alternates the original Python entry and the public native
+binding after warmup. It reports submission and batch-synchronized times in
+microseconds per call, in that order. These measurements include output
+allocation and dispatch. They do not measure model throughput.

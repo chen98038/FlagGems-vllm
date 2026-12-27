@@ -212,7 +212,7 @@ def build_extension(backend, root):
     )
     return CppExtension(
         "flaggems_vllm._cpp_ops",
-        sources=["csrc/bindings.cpp"],
+        sources=["csrc/bindings.cpp", "lib/cast_sigmoid.cpp"],
         include_dirs=list(map(str, includes)),
         library_dirs=list(map(str, libraries)),
         libraries=["triton_jit", *libs],

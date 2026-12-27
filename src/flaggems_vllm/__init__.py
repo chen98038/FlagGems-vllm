@@ -16,6 +16,7 @@
 flaggems_vllm - DNN operations implemented with Triton
 """
 
+import os as _os
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _metadata_version
 
@@ -32,6 +33,11 @@ from flaggems_vllm.runtime.symm_mem import (
 device = runtime.device.name
 vendor_name = runtime.device.vendor_name
 runtime.replace_customized_ops(globals())
+
+if _os.environ.get("FLAGGEMS_VLLM_USE_CPP") == "1":
+    from flaggems_vllm._cpp_dispatch import install_cpp_ops as _install_cpp_ops
+
+    _install_cpp_ops(globals(), vendor_name)
 
 # Enflame registers its combined implementation under the original decode name.
 if (

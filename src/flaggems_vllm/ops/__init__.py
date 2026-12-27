@@ -195,7 +195,6 @@ from flaggems_vllm.ops.indexer_k_quant_and_cache import indexer_k_quant_and_cach
 from flaggems_vllm.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.ops.instance_norm import instance_norm
 from flaggems_vllm.ops.lightning_indexer import lightning_indexer
-from flaggems_vllm.ops.logprob import compute_topk_scores
 from flaggems_vllm.ops.lora_expand import lora_expand
 from flaggems_vllm.ops.ihc import (
     ihc_post,
@@ -331,8 +330,6 @@ from flaggems_vllm.ops.stage_deepseek_v4_mega_moe_inputs import (
 )
 from flaggems_vllm.ops.swiglu import dswiglu, swiglu
 from flaggems_vllm.ops.thinking_budget import apply_thinking_budget
-from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode
-from flaggems_vllm.ops.top_k_per_row_prefill import top_k_per_row_prefill
 from flaggems_vllm.ops.topk_softmax import topk_softmax
 from flaggems_vllm.ops.topk_softplus_sqrt import topk_softplus_sqrt
 from flaggems_vllm.ops.triton_scaled_mm import triton_scaled_mm
@@ -710,6 +707,29 @@ __all__ = [
 
 # Backend-only APIs have no implementation on other vendors.
 from flaggems_vllm import runtime as _runtime
+
+# Some Cambricon Triton versions reject the optional noinline helper at
+# decoration time. All three exports import that same prefill module.
+try:
+    from flaggems_vllm.ops.logprob import compute_topk_scores
+    from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode
+    from flaggems_vllm.ops.top_k_per_row_prefill import top_k_per_row_prefill
+except RuntimeError as exc:
+    if _runtime.device.vendor_name != "cambricon" or not str(exc).startswith(
+        "The 'noinline' is not supported to be set to 'True' on mlu"
+    ):
+        raise
+
+    def _unsupported_mlu_topk(*args, **kwargs):
+        raise NotImplementedError(
+            "The installed Cambricon Triton cannot import the top-k prefill "
+            "helper with noinline=True. Use a compatible Triton or the "
+            "backend import compatibility fix."
+        )
+
+    compute_topk_scores = top_k_per_row_decode = top_k_per_row_prefill = (
+        _unsupported_mlu_topk
+    )
 
 if _runtime.device.vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops import attention as hygon_attention
